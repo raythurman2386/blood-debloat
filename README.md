@@ -17,11 +17,11 @@ All 12 binaries install into `~/.local/bin` (which precedes `/usr/local/bin` and
 | `apt` | `/usr/local/bin/apt` + `mintsystem` Python helpers | 206 lines Python 3 + `mint-apt-recommends.py` + `mint-apt-download.py` | Native Blood dispatcher with in-process `sort`, ANSI highlighting, native `recommends`, and native `download` |
 | `blood-update-daemon` | `mintUpdate` daemon | ~57 MB RSS resident Python/GTK process | Oneshot APT update checker + `systemd --user` timer (**0 MB RSS** idle, `< 2 MB` `--status`) |
 | `mintupdate-cli` | `/usr/bin/mintupdate-cli` | Python 3 CLI (part of 5,542-line `mintUpdate`) | Pure-Blood `list` / `upgrade` CLI with `-s`, `-k`, `-i`, `/etc/mintupdate.blacklist`, `-r`, `-d`, `-y` |
-| `mintreport` | `mintreport` / `mintreport-tray` | 2,994 lines Python/GTK (autostarted on login) | Pure-Blood crash & failed-unit scanner + `systemd --user` timer (**0 MB RSS** idle) + `--system-info` |
-| `mintinstall` | `/usr/bin/mintinstall` | 4,241 lines Python/GTK Software Manager | Direct `/var/lib/apt/lists/*_Packages` & `/var/lib/dpkg/status` search, info, categories, install/remove |
-| `mintbackup` | `/usr/bin/mintbackup` | 912 lines Python/GTK Backup Tool | Fast CLI for `backup-packages`, `restore-packages`, `backup-home` (smart exclusions), `restore-home` |
-| `mintstick` | `/usr/bin/mintstick` | Python/GTK USB Image Writer & Formatter | Safe `/sys/block/*/removable` scanner (hard-refuses internal drives) + ISO writer & formatter |
-| `sticky` | `/usr/bin/sticky` | Python/GTK Sticky Notes (autostarted on login) | Sub-millisecond JSON-backed sticky notes CLI (`list`, `add`, `show`, `edit`, `pin`, `rm`, `search`) |
+| `mintreport` | `mintreport` / `mintreport-tray` | 2,994 lines Python/GTK (autostarted on login) | **Native Blood `pkg/ui` GUI** (Reports + `inxi` System Info tabs) + headless CLI & `systemd --user` timer (**0 MB RSS** idle) |
+| `mintinstall` | `/usr/bin/mintinstall` | 4,241 lines Python/GTK Software Manager | **Native Blood `pkg/ui` GUI** + CLI scanning `/var/lib/apt/lists/*_Packages` & `/var/lib/dpkg/status` directly |
+| `mintbackup` | `/usr/bin/mintbackup` | 912 lines Python/GTK Backup Tool | **Native Blood `pkg/ui` GUI** + CLI for `backup-packages`, `restore-packages`, `backup-home`, `restore-home` |
+| `mintstick` | `/usr/bin/mintstick` | Python/GTK USB Image Writer & Formatter | **Native Blood `pkg/ui` GUI** (`-m iso` / `-m format`) + CLI scanning `/sys/block/*/removable` (hard-refuses internal drives) |
+| `sticky` | `/usr/bin/sticky` | Python/GTK Sticky Notes (autostarted on login) | **Native Blood `pkg/ui` Notes GUI** (sidebar, search, colors, pin, auto-save) + sub-millisecond CLI |
 
 ## Benchmarks
 
@@ -58,8 +58,16 @@ Measured on this machine (**Lenovo Yoga 7 16IRL8**, 13th Gen Intel i5-1335U, Lin
 
 ## Building & Installing
 
+### Prerequisites (for the 5 Native `pkg/ui` Desktop GUIs)
+
 ```sh
-export BLOOD_CC=~/.local/llvm-18/usr/bin/clang-18
+sudo apt install clang-19 libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev libharfbuzz-dev
+# Unpack wgpu-native v29 (gfx-rs/wgpu-native) headers & lib into /usr/local/{include/webgpu,lib}:
+# sudo cp -r wgpu-native/include/webgpu /usr/local/include/ && sudo cp wgpu-native/lib/libwgpu_native.so /usr/local/lib/ && sudo ldconfig
+```
+
+```sh
+export BLOOD_CC=/usr/bin/clang-19
 
 blood check .
 blood test .
