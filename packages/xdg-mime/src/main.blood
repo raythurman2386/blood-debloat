@@ -1,0 +1,1202 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood drop-in replacement for `/usr/bin/xdg-mime` (1,794 lines of `/bin/sh`).
+//!
+//! Implements `query filetype`, `query default`, `default`, `install` and
+//! `uninstall` directly from `/usr/share/mime/globs2`, `mimeapps.list`,
+//! `mimeinfo.cache`, `defaults.list` and `.desktop` files with no shell forks.
+namespace xdg_mime
+
+const VERSION: str = "0.1.0 (blood-debloat)"
+
+const USAGE: str = r#"   xdg-mime - command line tool for querying information about
+   file type handling and adding descriptions for new file types
+
+Synopsis
+
+   xdg-mime query { filetype FILE | default mimetype }
+
+   xdg-mime default application mimetype(s)
+
+   xdg-mime install [--mode mode] [--novendor] mimetypes-file
+
+   xdg-mime uninstall [--mode mode] mimetypes-file
+
+   xdg-mime { --help | --manual | --version }
+"#
+
+const MANUAL: str = USAGE
+
+struct Paths {
+    config_home: str,
+    data_home: str,
+    config_dirs: Vec<str>,
+    data_dirs: Vec<str>,
+    path_env: str,
+}
+
+struct Candidate {
+    pref: i64,
+    app: str,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn err_syntax(msg: str) needs { std.sys.Stdio } {
+    write_err("xdg-mime: $msg")
+    write_err("Try 'xdg-mime --help' for more information.")
+}
+
+priv fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn env_opt(key: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+priv fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    match env_opt(key) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+priv fn basename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() {
+        path.clone()
+    } else {
+        parts[parts.len() - 1].clone()
+    }
+}
+
+priv fn split_colon(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.split(":") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+priv fn get_paths() -> Paths needs { std.sys.Env } {
+    let home = env_or("HOME", "/")
+    let config_home = env_or("XDG_CONFIG_HOME", "$home/.config")
+    let data_home = env_or("XDG_DATA_HOME", "$home/.local/share")
+    let config_dirs = split_colon(env_or("XDG_CONFIG_DIRS", "/etc/xdg"))
+    let data_dirs = split_colon(env_or("XDG_DATA_DIRS", "/usr/local/share:/usr/share"))
+    let path_env = env_or("PATH", "/usr/local/bin:/usr/bin:/bin")
+    Paths { config_home, data_home, config_dirs, data_dirs, path_env }
+}
+
+priv fn exists_ok(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn resolve_exec(word: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let w = word.trim().replace("\"", "")
+    if w.is_empty() {
+        return ""
+    }
+    if w.contains("/") {
+        if exists_ok(w) {
+            return try { std.sys.Fs.resolve(w)? } catch {
+                std.sys.IoError { .. } => w.clone(),
+            }
+        }
+        return ""
+    }
+    let paths = get_paths()
+    for dir in split_colon(paths.path_env) {
+        let p = "$dir/$w"
+        if exists_ok(p) {
+            return try { std.sys.Fs.resolve(p)? } catch {
+                std.sys.IoError { .. } => p.clone(),
+            }
+        }
+    }
+    ""
+}
+
+priv fn first_word(s: str) -> str {
+    for part in s.split(" ") {
+        let t = part.trim()
+        if !t.is_empty() && !t.starts_with("%") {
+            return t.clone()
+        }
+    }
+    ""
+}
+
+priv fn desktop_exec_line(txt: str) -> Option<str> {
+    for line in txt.lines() {
+        let t = line.trim()
+        if t.starts_with("Exec") {
+            let idx: Option<u64> = try { .Some(t.find("=")?) } catch {
+                std.NotFound => .None,
+            }
+            if idx is .Some(i) {
+                let key = t[0..i].trim()
+                if key == "Exec" || key.starts_with("Exec[") {
+                    return .Some(t[(i + 1)..t.len()].trim().clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn desktop_file_path(app: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let paths = get_paths()
+    let dirs: Vec<str> = []
+    dirs.push("${paths.data_home}/applications")
+    for d in paths.data_dirs {
+        dirs.push("$d/applications")
+    }
+    for dir in dirs {
+        let direct = "$dir/$app"
+        if exists_ok(direct) {
+            return .Some(direct)
+        }
+        let entries = try { std.sys.Fs.list(dir)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for e in entries {
+            if e.kind == std.sys.FileKind.Dir {
+                let nested = "$dir/${e.name}/$app"
+                if exists_ok(nested) {
+                    return .Some(nested)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn desktop_binary(app: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = match desktop_file_path(app) {
+        .Some(p) => p,
+        .None => return "",
+    }
+    let txt = match read_opt(path) {
+        .Some(t) => t,
+        .None => return "",
+    }
+    match desktop_exec_line(txt) {
+        .Some(exec) => resolve_exec(first_word(exec)),
+        .None => "",
+    }
+}
+
+priv fn desktop_installed(app: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    !desktop_binary(app).is_empty()
+}
+
+priv fn desktop_prefixes() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if env_opt("XDG_CURRENT_DESKTOP") is .Some(cd) {
+        for part in cd.split(":") {
+            let t = part.trim()
+            if !t.is_empty() {
+                let p = "${ascii_lower(t)}-"
+                if !out.contains(p) {
+                    out.push(p)
+                }
+            }
+        }
+    }
+    out.push("")
+    out
+}
+
+priv fn is_kde() -> bool needs { std.sys.Env } {
+    if env_opt("KDE_FULL_SESSION") is .Some(_) {
+        return true
+    }
+    if env_opt("KDE_SESSION_VERSION") is .Some(_) {
+        return true
+    }
+    if env_opt("XDG_CURRENT_DESKTOP") is .Some(cd) {
+        for part in cd.split(":") {
+            if ascii_lower(part.trim()) == "kde" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn update_kde_cache() needs { std.sys.Process, std.sys.Env } {
+    let bin = if env_or("KDE_SESSION_VERSION", "6") == "5" {
+        "kbuildsycoca5"
+    } else {
+        "kbuildsycoca6"
+    }
+    let cmd = std.sys.command(bin)
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    try {
+        let _ = std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MIME filetype detection
+// ---------------------------------------------------------------------------
+
+priv fn class_match(pat: str, start: u64, c: u8, sensitive: bool) -> (bool, u64) {
+    let i = start + 1
+    let negate = false
+    if i < pat.len() && (pat.byte(i) == 94u8 || pat.byte(i) == 33u8) {
+        negate = true
+        i = i + 1
+    }
+    let matched = false
+    let target = if sensitive { c } else { lower_byte(c) }
+    let first = true
+    let prev: u8 = 0
+    let closed = false
+    let next_index = start + 1
+    while i < pat.len() {
+        let pc = pat.byte(i)
+        if pc == 93u8 && !first {
+            closed = true
+            next_index = i + 1
+            break
+        }
+        if pc == 45u8 && !first && i + 1 < pat.len() && pat.byte(i + 1) != 93u8 && prev != 0 {
+            let hi = pat.byte(i + 1)
+            let lo = if sensitive { prev } else { lower_byte(prev) }
+            let h = if sensitive { hi } else { lower_byte(hi) }
+            if target >= lo && target <= h {
+                matched = true
+            }
+            i = i + 2
+            prev = 0
+            first = false
+            continue
+        }
+        let cc = if sensitive { pc } else { lower_byte(pc) }
+        if cc == target {
+            matched = true
+        }
+        prev = pc
+        first = false
+        i = i + 1
+    }
+    if !closed {
+        return (false, start)
+    }
+    if negate {
+        (!matched, next_index)
+    } else {
+        (matched, next_index)
+    }
+}
+
+priv fn glob_match(pat: str, name: str, sensitive: bool) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    let star: Option<u64> = .None
+    let star_n: u64 = 0
+    let plen = pat.len()
+    let nlen = name.len()
+    if plen == 0 {
+        return nlen == 0
+    }
+    while n < nlen {
+        let advanced = false
+        if p < plen {
+            let pc = pat.byte(p)
+            if pc == 42u8 {
+                star = .Some(p)
+                star_n = n
+                p = p + 1
+                advanced = true
+            } else if pc == 63u8 {
+                p = p + 1
+                n = n + 1
+                advanced = true
+            } else if pc == 91u8 {
+                let (ok, nextp) = class_match(pat, p, name.byte(n), sensitive)
+                if ok {
+                    p = nextp
+                    n = n + 1
+                    advanced = true
+                }
+            } else {
+                let a = if sensitive { pc } else { lower_byte(pc) }
+                let nb = name.byte(n)
+                let b = if sensitive { nb } else { lower_byte(nb) }
+                if a == b {
+                    p = p + 1
+                    n = n + 1
+                    advanced = true
+                }
+            }
+        }
+        if !advanced {
+            if star is .Some(sp) {
+                star_n = star_n + 1
+                n = star_n
+                p = sp + 1
+            } else {
+                return false
+            }
+        }
+    }
+    while p < plen && pat.byte(p) == 42u8 {
+        p = p + 1
+    }
+    p >= plen
+}
+
+priv fn mime_from_globs2(name: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let txt = match read_opt("/usr/share/mime/globs2") {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let best_w: u64 = 0
+    let best_len: u64 = 0
+    let best_mime = ""
+    let found = false
+    for line in txt.lines() {
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let c1: Option<u64> = try { .Some(line.find(":")?) } catch {
+            std.NotFound => .None,
+        }
+        if c1 is .None {
+            continue
+        }
+        let i1 = match c1 { .Some(v) => v, .None => continue }
+        let rest = line[(i1 + 1)..line.len()]
+        let c2: Option<u64> = try { .Some(rest.find(":")?) } catch {
+            std.NotFound => .None,
+        }
+        if c2 is .None {
+            continue
+        }
+        let i2 = match c2 { .Some(v) => v, .None => continue }
+        let w = try { std.num.parse_u64(line[0..i1].trim())? } catch {
+            std.Malformed { .. } => 0,
+            std.Overflow => 0,
+        }
+        let mime = rest[0..i2].trim().clone()
+        let pat = rest[(i2 + 1)..rest.len()].trim().clone()
+        if pat.is_empty() || mime.is_empty() {
+            continue
+        }
+        let target = if pat.contains("/") { path } else { name }
+        let sens = w >= 80
+        if glob_match(pat, target, sens) {
+            let plen = pat.len()
+            if !found || w > best_w || (w == best_w && plen > best_len) {
+                best_w = w
+                best_len = plen
+                best_mime = mime.clone()
+                found = true
+            }
+        }
+    }
+    if found { .Some(best_mime) } else { .None }
+}
+
+priv fn starts_with_str(data: Vec<u8>, s: str, off: u64) -> bool {
+    if off + s.len() > data.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        if data[off + i] != s.byte(i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn detect_magic(data: Vec<u8>) -> Option<str> {
+    if starts_with_str(data, "%PDF-", 0) {
+        return .Some("application/pdf")
+    }
+    if data.len() >= 4 && data[0] == 137u8 && data[1] == 80u8 && data[2] == 78u8 && data[3] == 71u8 {
+        return .Some("image/png")
+    }
+    if data.len() >= 3 && data[0] == 255u8 && data[1] == 216u8 && data[2] == 255u8 {
+        return .Some("image/jpeg")
+    }
+    if starts_with_str(data, "GIF87a", 0) || starts_with_str(data, "GIF89a", 0) {
+        return .Some("image/gif")
+    }
+    if starts_with_str(data, "RIFF", 0) {
+        if starts_with_str(data, "WEBP", 8) {
+            return .Some("image/webp")
+        }
+        if starts_with_str(data, "WAVE", 8) {
+            return .Some("audio/x-wav")
+        }
+    }
+    if data.len() >= 4 && data[0] == 80u8 && data[1] == 75u8 && (data[2] == 3u8 || data[2] == 5u8 || data[2] == 7u8) {
+        return .Some("application/zip")
+    }
+    if data.len() >= 2 && data[0] == 31u8 && data[1] == 139u8 {
+        return .Some("application/gzip")
+    }
+    if data.len() >= 6 && data[0] == 253u8 && data[1] == 55u8 && data[2] == 122u8 && data[3] == 88u8 && data[4] == 90u8 && data[5] == 0u8 {
+        return .Some("application/x-xz")
+    }
+    if starts_with_str(data, "BZh", 0) {
+        return .Some("application/x-bzip2")
+    }
+    if data.len() >= 6 && data[0] == 55u8 && data[1] == 122u8 && data[2] == 188u8 && data[3] == 175u8 && data[4] == 39u8 && data[5] == 28u8 {
+        return .Some("application/x-7z-compressed")
+    }
+    if starts_with_str(data, "Rar!", 0) {
+        return .Some("application/vnd.rar")
+    }
+    if data.len() >= 4 && data[0] == 127u8 && data[1] == 69u8 && data[2] == 76u8 && data[3] == 70u8 {
+        return .Some("application/x-executable")
+    }
+    if data.len() >= 4 && data[0] == 237u8 && data[1] == 171u8 && data[2] == 238u8 && data[3] == 219u8 {
+        return .Some("application/x-rpm")
+    }
+    if starts_with_str(data, "SQLite format 3", 0) {
+        return .Some("application/vnd.sqlite3")
+    }
+    if starts_with_str(data, "OggS", 0) {
+        return .Some("application/ogg")
+    }
+    if starts_with_str(data, "fLaC", 0) {
+        return .Some("audio/flac")
+    }
+    if starts_with_str(data, "ID3", 0) {
+        return .Some("audio/mpeg")
+    }
+    if starts_with_str(data, "ftyp", 4) {
+        return .Some("video/mp4")
+    }
+    if starts_with_str(data, "<?xml", 0) {
+        return .Some("application/xml")
+    }
+    .None
+}
+
+priv fn run_file_cmd(path: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/file")
+    cmd.args = ["--brief", "--dereference", "--mime-type", path.clone()]
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let t = out.stdout.trim()
+    if t.is_empty() { .None } else { .Some(t.clone()) }
+}
+
+priv fn query_filetype(path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let name = basename(path)
+    if mime_from_globs2(name, path) is .Some(m) {
+        return m
+    }
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => return "application/octet-stream",
+    }
+    if st.kind == std.sys.FileKind.Dir {
+        return "inode/directory"
+    }
+    let data = if st.len <= 2_000_000 {
+        try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { .. } => [],
+        }
+    } else {
+        []
+    }
+    if detect_magic(data) is .Some(m) {
+        return m
+    }
+    if run_file_cmd(path) is .Some(m) {
+        return m
+    }
+    "application/octet-stream"
+}
+
+// ---------------------------------------------------------------------------
+// Default application lookup
+// ---------------------------------------------------------------------------
+
+priv fn parse_mimeapps_default(txt: str, mime: str) -> Option<str> {
+    let in_default = false
+    let prefix = "$mime="
+    for raw in txt.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[Default Applications]") {
+            in_default = true
+            continue
+        }
+        if line.starts_with("[") {
+            in_default = false
+            continue
+        }
+        if in_default && line.starts_with(prefix) {
+            let val = line[prefix.len()..line.len()].trim()
+            if !val.is_empty() {
+                return .Some(val.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn first_desktop_in_value(value: str) -> str {
+    for part in value.split(";") {
+        let t = part.trim()
+        if !t.is_empty() {
+            return t.clone()
+        }
+    }
+    ""
+}
+
+priv fn parse_key_anywhere(txt: str, mime: str) -> Option<str> {
+    let prefix = "$mime="
+    for raw in txt.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with(prefix) {
+            let val = line[prefix.len()..line.len()].trim()
+            let app = first_desktop_in_value(val)
+            if !app.is_empty() {
+                return .Some(app)
+            }
+        }
+    }
+    .None
+}
+
+priv fn desktop_candidate(txt: str, mime: str) -> (bool, i64) {
+    let matched = false
+    let pref: i64 = 0
+    let mneedle = "MimeType="
+    let pneedle = "InitialPreference="
+    for raw in txt.lines() {
+        let line = raw.trim()
+        if line.starts_with(mneedle) {
+            let val = line[mneedle.len()..line.len()].trim()
+            for item in val.split(";") {
+                if item.trim() == mime {
+                    matched = true
+                    break
+                }
+            }
+        } else if line.starts_with(pneedle) {
+            let raw_pref = line[pneedle.len()..line.len()].trim().clone()
+            pref = try { std.num.parse_i64(raw_pref)? } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow => 0,
+            }
+        }
+    }
+    (matched, pref)
+}
+
+priv fn scan_desktops_for_mime(dir: str, mime: str) -> Option<Candidate> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let files: Vec<str> = []
+    let dirs: Vec<str> = []
+    for e in entries {
+        if e.kind == std.sys.FileKind.Dir {
+            dirs.push(e.name.clone())
+        } else if e.name.ends_with(".desktop") {
+            files.push(e.name.clone())
+        }
+    }
+    files.sort()
+    dirs.sort()
+    let best: Option<Candidate> = .None
+    for f in files {
+        let path = "$dir/$f"
+        let txt = match read_opt(path) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let (matched, pref) = desktop_candidate(txt, mime)
+        if matched {
+            let take = match best {
+                .Some(b) => pref > b.pref,
+                .None => true,
+            }
+            if take {
+                best = .Some(Candidate { pref, app: f.clone() })
+            }
+        }
+    }
+    for d in dirs {
+        let sub = scan_desktops_for_mime("$dir/$d", mime)
+        if sub is .Some(c) {
+            let take = match best {
+                .Some(b) => c.pref > b.pref,
+                .None => true,
+            }
+            if take {
+                best = .Some(c)
+            }
+        }
+    }
+    best
+}
+
+priv fn find_default(mime: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let paths = get_paths()
+    let prefixes = desktop_prefixes()
+    let config_dirs: Vec<str> = []
+    config_dirs.push(paths.config_home.clone())
+    for d in paths.config_dirs {
+        config_dirs.push(d.clone())
+    }
+    let app_dirs: Vec<str> = []
+    app_dirs.push("${paths.data_home}/applications")
+    for d in paths.data_dirs {
+        app_dirs.push("$d/applications")
+    }
+
+    for dir in config_dirs {
+        for pre in prefixes {
+            let f = "$dir/${pre}mimeapps.list"
+            if read_opt(f) is .Some(txt) {
+                if parse_mimeapps_default(txt, mime) is .Some(raw) {
+                    for app in raw.split(";") {
+                        let a = app.trim().clone()
+                        if !a.is_empty() && desktop_installed(a) {
+                            return a
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for dir in app_dirs {
+        for pre in prefixes {
+            let f = "$dir/${pre}mimeapps.list"
+            if read_opt(f) is .Some(txt) {
+                if parse_mimeapps_default(txt, mime) is .Some(raw) {
+                    for app in raw.split(";") {
+                        let a = app.trim().clone()
+                        if !a.is_empty() && desktop_installed(a) {
+                            return a
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let menu_prefix = env_or("XDG_MENU_PREFIX", "")
+    let cache_prefixes: Vec<str> = []
+    if !menu_prefix.is_empty() {
+        cache_prefixes.push(menu_prefix.clone())
+    }
+    cache_prefixes.push("")
+    for dir in app_dirs {
+        for pfx in cache_prefixes {
+            let f1 = "$dir/${pfx}defaults.list"
+            if read_opt(f1) is .Some(txt) {
+                if parse_key_anywhere(txt, mime) is .Some(app) {
+                    return app
+                }
+            }
+            let f2 = "$dir/${pfx}mimeinfo.cache"
+            if read_opt(f2) is .Some(txt) {
+                if parse_key_anywhere(txt, mime) is .Some(app) {
+                    return app
+                }
+            }
+        }
+    }
+
+    let best: Option<Candidate> = .None
+    for dir in app_dirs {
+        if scan_desktops_for_mime(dir, mime) is .Some(c) {
+            let take = match best {
+                .Some(b) => c.pref > b.pref,
+                .None => true,
+            }
+            if take {
+                best = .Some(c)
+            }
+        }
+    }
+    match best {
+        .Some(c) => c.app,
+        .None => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Setting defaults (mimeapps.list)
+// ---------------------------------------------------------------------------
+
+priv fn update_mimeapps_text(txt: str, mime: str, app: str) -> str {
+    let lines: Vec<str> = []
+    for l in txt.lines() {
+        lines.push(l.clone())
+    }
+    let prefix = "$mime="
+    let newline = "$mime=$app"
+    let section_idx: Option<u64> = find_section(lines, "[Default Applications]")
+    let out: Vec<str> = []
+    if section_idx is .Some(sidx) {
+        let in_default = false
+        let inserted = false
+        let i: u64 = 0
+        while i < lines.len() {
+            let line = lines[i].clone()
+            let t = line.trim()
+            if in_default && line.starts_with("[") {
+                if !inserted {
+                    out.push(newline.clone())
+                    inserted = true
+                }
+                in_default = false
+                out.push(line.clone())
+            } else if t == "[Default Applications]" {
+                in_default = true
+                out.push(line.clone())
+            } else if in_default && !inserted && t.starts_with(prefix) {
+                out.push(newline.clone())
+                inserted = true
+            } else {
+                out.push(line.clone())
+            }
+            i = i + 1
+        }
+        if in_default && !inserted {
+            out.push(newline.clone())
+        }
+    } else {
+        let has_content = !txt.trim().is_empty()
+        let i: u64 = 0
+        while i < lines.len() {
+            out.push(lines[i].clone())
+            i = i + 1
+        }
+        if has_content {
+            out.push("")
+        }
+        out.push("[Default Applications]".clone())
+        out.push(newline.clone())
+    }
+    let joined = std.text.join(out, "\n")
+    "$joined\n"
+}
+
+priv fn find_section(lines: Vec<str>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].trim() == name {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn set_default(mime: str, app: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let paths = get_paths()
+    let file = "${paths.config_home}/mimeapps.list"
+    let parent = "${paths.config_home}"
+    try { std.sys.Fs.make_dir_all(parent)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let existing = match read_opt(file) {
+        .Some(t) => t,
+        .None => "",
+    }
+    let updated = update_mimeapps_text(existing, mime, app)
+    try { std.sys.write_text(file, updated)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// install / uninstall
+// ---------------------------------------------------------------------------
+
+priv fn vendor_prefix_ok(name: str) -> bool {
+    let idx: Option<u64> = try { .Some(name.find("-")?) } catch {
+        std.NotFound => .None,
+    }
+    if idx is .None {
+        return false
+    }
+    let dash = match idx { .Some(v) => v, .None => return false }
+    if dash == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < dash {
+        let c = name.byte(i)
+        let alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        if !alpha {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn mode_is_system() -> bool needs { std.sys.Env } {
+    if env_opt("XDG_UTILS_INSTALL_MODE") is .Some(m) {
+        if m == "system" {
+            return true
+        }
+        if m == "user" {
+            return false
+        }
+    }
+    env_or("USER", "") == "root"
+}
+
+priv fn run_update_mime_db(dir: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("update-mime-database")
+    cmd.args = [dir.clone()]
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    try {
+        let _ = std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn install_mimetype(file: str, mode_system: bool, vendor: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let base_name = basename(file)
+    if vendor && !vendor_prefix_ok(base_name) {
+        write_err("xdg-mime: mimetype file '$base_name' does not have a proper vendor prefix")
+        write_err("A vendor prefix consists of alpha characters ([a-zA-Z]) and is terminated")
+        write_err("with a dash (\"-\"). An example would be 'example-$base_name'")
+        write_err("Use --novendor to override.")
+        return 1
+    }
+    let paths = get_paths()
+    let mime_base = if mode_system {
+        let first_base = "/usr/share"
+        for d in paths.data_dirs {
+            let cand = "$d/mime/packages"
+            if exists_ok(cand) {
+                first_base = d.clone()
+                break
+            }
+        }
+        "${first_base}/mime"
+    } else {
+        "${paths.data_home}/mime"
+    }
+    let packages = "$mime_base/packages"
+    try { std.sys.Fs.make_dir_all(packages)? } catch {
+        std.sys.IoError { .. } => return 4,
+    }
+    let dest = "$packages/$base_name"
+    let bytes = try { std.sys.Fs.read(file)? } catch {
+        std.sys.IoError { .. } => return 4,
+    }
+    try { std.sys.Fs.write(dest, bytes)? } catch {
+        std.sys.IoError { .. } => return 4,
+    }
+    run_update_mime_db(mime_base.clone())
+    if !mode_system && is_kde() {
+        update_kde_cache()
+    }
+    0
+}
+
+priv fn uninstall_mimetype(file: str, mode_system: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let base_name = basename(file)
+    let paths = get_paths()
+    let mime_base = if mode_system {
+        let first_base = "/usr/share"
+        for d in paths.data_dirs {
+            let cand = "$d/mime/packages"
+            if exists_ok(cand) {
+                first_base = d.clone()
+                break
+            }
+        }
+        "${first_base}/mime"
+    } else {
+        "${paths.data_home}/mime"
+    }
+    let dest = "$mime_base/packages/$base_name"
+    if exists_ok(dest) {
+        try { std.sys.Fs.remove(dest)? } catch {
+            std.sys.IoError { .. } => return 4,
+        }
+    }
+    run_update_mime_db(mime_base.clone())
+    if !mode_system && is_kde() {
+        update_kde_cache()
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+priv fn check_desktop_arg(app: str) -> bool {
+    if app.is_empty() || app.contains("/") || !app.ends_with(".desktop") {
+        return false
+    }
+    true
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    for a in args {
+        if a == "--help" || a == "-h" {
+            write_out(USAGE)
+            write_out("Use 'man xdg-mime' or 'xdg-mime --manual' for additional info.\n")
+            return 0
+        }
+        if a == "--manual" {
+            write_out(MANUAL)
+            return 0
+        }
+        if a == "--version" || a == "-v" {
+            write_out("xdg-mime $VERSION\n")
+            return 0
+        }
+    }
+    let filtered: Vec<str> = []
+    for a in args {
+        if a == "--" {
+            continue
+        }
+        filtered.push(a.clone())
+    }
+    if filtered.is_empty() {
+        err_syntax("no command given")
+        return 1
+    }
+    let cmd = filtered[0].clone()
+
+    if cmd == "query" {
+        if filtered.len() < 3 {
+            err_syntax("query requires an action and argument")
+            return 1
+        }
+        let what = filtered[1].clone()
+        let arg = filtered[2].clone()
+        if what == "filetype" {
+            if arg.is_empty() || arg.starts_with("-") {
+                err_syntax("invalid file argument '$arg'")
+                return 1
+            }
+            if !exists_ok(arg) {
+                write_err("xdg-mime: file '$arg' does not exist")
+                return 2
+            }
+            let kind = try { std.sys.Fs.stat(arg)? } catch {
+                std.sys.IoError { .. } => return 4,
+            }
+            if kind.kind == std.sys.FileKind.Dir {
+                write_out("inode/directory\n")
+                return 0
+            }
+            let mime = query_filetype(arg)
+            write_out("$mime\n")
+            return 0
+        }
+        if what == "default" {
+            if arg.is_empty() {
+                err_syntax("mimetype argument missing")
+                return 1
+            }
+            let app = find_default(arg)
+            if !app.is_empty() {
+                write_out("$app\n")
+            }
+            return 0
+        }
+        err_syntax("unknown query action '$what'")
+        return 1
+    }
+
+    if cmd == "default" {
+        if filtered.len() < 3 {
+            if filtered.len() < 2 {
+                err_syntax("application argument missing")
+            } else {
+                err_syntax("mimetype argument missing")
+            }
+            return 1
+        }
+        let app = filtered[1].clone()
+        if app.starts_with("-") || !check_desktop_arg(app) {
+            err_syntax("malformed argument '$app', expected *.desktop")
+            return 1
+        }
+        let i: u64 = 2
+        while i < filtered.len() {
+            let mime = filtered[i].clone()
+            if mime.is_empty() || mime.starts_with("-") {
+                err_syntax("unexpected option '$mime'")
+                return 1
+            }
+            if !set_default(mime, app) {
+                write_err("xdg-mime: failed to update mimeapps.list")
+                return 4
+            }
+            i = i + 1
+        }
+        if is_kde() {
+            update_kde_cache()
+        }
+        return 0
+    }
+
+    if cmd == "install" || cmd == "uninstall" {
+        let mode_system_opt: Option<bool> = .None
+        let vendor = true
+        let filename = ""
+        let i: u64 = 1
+        while i < filtered.len() {
+            let a = filtered[i].clone()
+            if a == "--mode" {
+                i = i + 1
+                if i >= filtered.len() {
+                    err_syntax("mode argument missing for --mode")
+                    return 1
+                }
+                let m = filtered[i].clone()
+                if m == "user" {
+                    mode_system_opt = .Some(false)
+                } else if m == "system" {
+                    mode_system_opt = .Some(true)
+                } else {
+                    err_syntax("unknown mode '$m'")
+                    return 1
+                }
+            } else if a == "--novendor" {
+                vendor = false
+            } else if a.starts_with("-") {
+                err_syntax("unexpected option '$a'")
+                return 1
+            } else {
+                if !filename.is_empty() {
+                    err_syntax("unexpected argument '$a'")
+                    return 1
+                }
+                filename = a.clone()
+            }
+            i = i + 1
+        }
+        let mode_system = if mode_system_opt is .Some(v) { v } else { mode_is_system() }
+        if filename.is_empty() {
+            err_syntax("mimetypes-file argument missing")
+            return 1
+        }
+        if !exists_ok(filename) {
+            write_err("xdg-mime: file '$filename' does not exist")
+            return 2
+        }
+        if cmd == "install" {
+            return install_mimetype(filename, mode_system, vendor)
+        }
+        return uninstall_mimetype(filename, mode_system)
+    }
+
+    err_syntax("unknown command '$cmd'")
+    1
+}
+
+test "glob_match handles suffixes, classes and case sensitivity" {
+    assert glob_match("*.txt", "notes.txt", false)
+    assert !glob_match("*.txt", "notes.pdf", false)
+    assert glob_match("*.so.[0-9]*", "libfoo.so.6", false)
+    assert glob_match("Makefile", "Makefile", true)
+    assert !glob_match("*.C", "foo.c", true)
+    assert glob_match("*.C", "foo.c", false)
+}
+
+test "parse_mimeapps_default only reads Default Applications" {
+    let txt = "[Added Associations]\ntext/plain=foo.desktop\n\n[Default Applications]\ntext/plain=a.desktop;b.desktop;\n"
+    assert parse_mimeapps_default(txt, "text/plain") == .Some("a.desktop;b.desktop;")
+    assert parse_mimeapps_default(txt, "image/png") == .None
+}
+
+test "update_mimeapps_text replaces and appends entries" {
+    let txt = "[Default Applications]\ntext/plain=old.desktop\n\n[Added Associations]\ntext/plain=x.desktop\n"
+    let updated = update_mimeapps_text(txt, "text/plain", "new.desktop")
+    assert updated.contains("text/plain=new.desktop")
+    assert !updated.contains("text/plain=old.desktop")
+    let fresh = update_mimeapps_text("", "image/png", "eog.desktop")
+    assert fresh.contains("[Default Applications]")
+    assert fresh.contains("image/png=eog.desktop")
+}
+
+test "vendor prefix check mirrors xdg-mime" {
+    assert vendor_prefix_ok("vendor-types.xml")
+    assert !vendor_prefix_ok("types.xml")
+    assert !vendor_prefix_ok("1vendor-types.xml")
+}

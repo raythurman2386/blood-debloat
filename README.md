@@ -1,18 +1,18 @@
 # blood-debloat
 
-Pure-Blood (`0.0.25`) drop-in replacements for bloated shell scripts, Perl/Python wrappers, and resident daemons audited from my wife's Linux Mint install.
+Pure-Blood (`0.0.25`) drop-in replacements for bloated shell scripts, Perl/Python wrappers, and resident daemons audited from my wife's Linux Mint install, plus Fedora KDE Plasma additions (`kinfo`, `xdg-mime`, `xdg-settings`).
 
-> **Note:** These replacements were audited, built, and tuned specifically for a Linux Mint desktop install (Cinnamon / Ubuntu-based APT) — originally from my wife's Linux Mint machine — though most tools (`neofetch`, `inxi`, `xdg-open`, `search`, `blood-update-daemon`, `sticky`, `mintbackup`, `mintstick`) work on other Debian/Ubuntu-based Linux desktops as well.
+> **Note:** The first 12 replacements were audited, built, and tuned for a Linux Mint desktop install (Cinnamon / Ubuntu-based APT), though most tools (`neofetch`, `inxi`, `xdg-open`, `search`, `blood-update-daemon`, `sticky`, `mintbackup`, `mintstick`) work on other Debian/Ubuntu-based Linux desktops as well. The `kinfo`, `xdg-mime`, and `xdg-settings` packages were audited on Fedora 45 KDE Plasma; see [`docs/fedora-kde-audit.md`](docs/fedora-kde-audit.md) for the scan and reject list.
 
-All 12 binaries install into `~/.local/bin` (which precedes `/usr/local/bin` and `/usr/bin` on `$PATH`), so the original system files remain untouched and every replacement is instantly reversible.
+All 15 binaries install into `~/.local/bin` (which precedes `/usr/local/bin` and `/usr/bin` on `$PATH`), so the original system files remain untouched and every replacement is instantly reversible.
 
-## Included Replacements (12 Pure-Blood Binaries)
+## Included Replacements (15 Pure-Blood Binaries)
 
 | Binary | Replaces | Original Bloat | Blood Replacement |
 |---|---|---|---|
 | `inxi` | `/usr/bin/inxi` | 38,457 lines / 1.3 MB Perl monolith | Direct `/proc`, `/sys`, `/etc`, `/usr/share/misc/pci.ids` reader (`-b`, `-F`, `-S`, `-M`, `-B`, `-C`, `-G`, `-A`, `-N`, `-D`, `-I`, `-z`, `-c0`) |
 | `neofetch` | `/usr/bin/neofetch` | 10,573 lines / 341 KB bash monolith | Direct `/proc`, `/sys`, `/etc`, `/var/lib/dpkg/status`, and `pci.ids` reader + Mint ASCII logo |
-| `xdg-open` | `/usr/bin/xdg-open` | 1,068 lines / 26 KB `/bin/sh` | Direct `mimeapps.list` + `.desktop` resolver with detached `spawn_io` (`--resolve` supported) |
+| `xdg-open` | `/usr/bin/xdg-open` | 1,068 lines / 26 KB `/bin/sh` (Fedora: 1,267 lines / 32 KB) | Direct `mimeapps.list` (including desktop-prefixed lists like `kde-mimeapps.list`) + `.desktop` resolver with detached `spawn_io` (`--resolve` supported) |
 | `search` | `/usr/local/bin/search` | 67 lines bash (`find -exec grep {} \;`, 1 fork/file) | Single in-process recursive directory walker & colored substring matcher |
 | `apt` | `/usr/local/bin/apt` + `mintsystem` Python helpers | 206 lines Python 3 + `mint-apt-recommends.py` + `mint-apt-download.py` | Native Blood dispatcher with in-process `sort`, ANSI highlighting, native `recommends`, and native `download` |
 | `blood-update-daemon` | `mintUpdate` daemon | ~57 MB RSS resident Python/GTK process | Oneshot APT update checker + `systemd --user` timer (**0 MB RSS** idle, `< 2 MB` `--status`) |
@@ -22,6 +22,9 @@ All 12 binaries install into `~/.local/bin` (which precedes `/usr/local/bin` and
 | `mintbackup` | `/usr/bin/mintbackup` | 912 lines Python/GTK Backup Tool | **Native Blood `pkg/ui` GUI** + CLI for `backup-packages`, `restore-packages`, `backup-home`, `restore-home` |
 | `mintstick` | `/usr/bin/mintstick` | Python/GTK USB Image Writer & Formatter | **Native Blood `pkg/ui` GUI** (`-m iso` / `-m format`) + CLI scanning `/sys/block/*/removable` (hard-refuses internal drives) |
 | `sticky` | `/usr/bin/sticky` | Python/GTK Sticky Notes (autostarted on login) | **Native Blood `pkg/ui` Notes GUI** (sidebar, search, colors, pin, auto-save) + sub-millisecond CLI |
+| `kinfo` | `/usr/bin/kinfo` | 588-byte shell wrapper launching `kcmshell6 kcm_about-distro` (~0.58 s / ~190 MB RSS) | Direct `/etc/os-release`, `/proc`, `/sys`, udev DMI memory db, `amdgpu.ids` / `pci.ids` and KDE/Qt library-version reader; byte-identical output |
+| `xdg-mime` | `/usr/bin/xdg-mime` | 1,794 lines / 48 KB `/bin/sh` | Direct `globs2` + magic + `mimeapps.list` + `.desktop` resolver; `query`, `default`, `install`, `uninstall` |
+| `xdg-settings` | `/usr/bin/xdg-settings` | 1,608 lines / 44 KB `/bin/sh` | Direct `mimeapps.list` / `kdeglobals` / `emaildefaults` get/check/set for `default-web-browser` and `default-url-scheme-handler` |
 
 ## Benchmarks
 
@@ -54,7 +57,28 @@ Measured on this machine (**Lenovo Yoga 7 16IRL8**, 13th Gen Intel i5-1335U, Lin
 | `mintreport --check --no-notify` | **3.5 / 3.7 ms (6.3 MB peak, 0 MB idle)** | Replaces 2,994-line Python/GTK `mintreport-tray` |
 | `mintinstall search firefox --limit 10` | **176.8 / 185.4 ms** | Scans full APT `Packages` lists directly in-process |
 
-**Total release binary size (all 12 tools combined):** **5.2 MB** (`217 KB – 566 KB` each).
+**Total release binary size (Mint tools combined):** **5.2 MB** (`217 KB – 566 KB` each).
+
+### Fedora 45 KDE Plasma Additions (measured on an AMD Ryzen 5 7640HS host, Blood `0.0.25`)
+
+| Benchmark | Original avg (peak RSS) | Blood avg (peak RSS) | Speedup |
+|---|---|---|---|
+| `kinfo` | 583.7 ms (189.9 MB) | **4.0 ms (2.4 MB)** | **~146× faster, ~79× less RAM** |
+| `xdg-mime query default text/plain` | 35.3 ms (5.0 MB) | **1.16 ms (2.5 MB)** | **30.3× faster** |
+| `xdg-mime query default application/pdf` | 13.9 ms (4.9 MB) | **0.97 ms (2.5 MB)** | **14.3× faster** |
+| `xdg-mime query filetype /bin/ls` | 12.7 ms (17.8 MB) | **1.24 ms (2.7 MB)** | **10.3× faster** |
+| `xdg-mime query filetype /etc/hosts` | 12.9 ms (17.9 MB) | **5.67 ms (13.1 MB)** | **2.3× faster** |
+| `xdg-settings get default-web-browser` | 17.1 ms (4.9 MB) | **0.85 ms (2.5 MB)** | **20.1× faster** |
+| `xdg-settings check default-web-browser google-chrome.desktop` | 53.7 ms (5.0 MB) | **1.07 ms (2.5 MB)** | **50.1× faster** |
+| `xdg-settings get default-url-scheme-handler https` | 17.7 ms (4.9 MB) | **1.07 ms (2.5 MB)** | **16.5× faster** |
+| `xdg-settings check default-url-scheme-handler https google-chrome.desktop` | 32.0 ms (4.8 MB) | **1.06 ms (2.5 MB)** | **30.1× faster** |
+| `xdg-settings set default-web-browser org.mozilla.firefox.desktop` (temp config) | 290.1 ms | **59.6 ms** | **4.9× faster** (dominated by `kbuildsycoca6`) |
+| `xdg-mime default org.mozilla.firefox.desktop application/pdf` (temp config) | 64.1 ms | **57.9 ms** | **1.1× faster** (both wait on `kbuildsycoca6`) |
+
+Release sizes for the three Fedora additions: `kinfo` 286 KB, `xdg-mime` 598 KB,
+`xdg-settings` 610 KB. The existing `xdg-open` replacement also works on Fedora KDE.
+See [`docs/fedora-kde-audit.md`](docs/fedora-kde-audit.md) for the full scan, rejected
+candidates (firewalld, ABRT, quickemu, dracut, Plasma daemons, etc.), and reasons.
 
 ## Building & Installing
 
@@ -85,7 +109,10 @@ for pair in \
   "mintbackup.main:mintbackup" \
   "mintstick.main:mintstick" \
   "mintinstall.main:mintinstall" \
-  "sticky.main:sticky"; do
+  "sticky.main:sticky" \
+  "kinfo.main:kinfo" \
+  "xdg_mime.main:xdg-mime" \
+  "xdg_settings.main:xdg-settings"; do
   entry="${pair%%:*}"
   out="${pair##*:}"
   blood build "$entry" --release -o "target/$out"

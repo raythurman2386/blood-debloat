@@ -1,0 +1,691 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood drop-in replacement for KDE's `/usr/bin/kinfo` (a 588-byte shell
+//! wrapper that starts `kcmshell6 kcm_about-distro` -> ~0.6 s and ~190 MB RSS).
+//!
+//! Reads `/etc/os-release`, `/proc`, `/sys`, KDE/Qt library symlinks, PCI IDs
+//! and `libdrm`'s `amdgpu.ids` directly in a few milliseconds.
+namespace kinfo
+
+const VERSION: str = "0.1.0 (blood-debloat)"
+
+const USAGE: str = r#"kinfo - show KDE system information (pure Blood)
+
+Usage:
+  kinfo             Print operating system, KDE/Qt versions, kernel, platform,
+                    CPU, memory and GPU information
+  kinfo --help      Show this help
+  kinfo --version   Show the replacement version
+"#
+
+struct CpuInfo {
+    threads: u64,
+    model: str,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn read_trim(path: str) -> str needs { std.sys.Fs } {
+    match read_opt(path) {
+        .Some(s) => s.trim().clone(),
+        .None => "",
+    }
+}
+
+priv fn env_opt(key: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 97u8 && c <= 122u8 {
+            out.push_byte(c - 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn basename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() {
+        path.clone()
+    } else {
+        parts[parts.len() - 1].clone()
+    }
+}
+
+priv fn hex_digit(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 {
+        c - 48u8
+    } else if c >= 65u8 && c <= 70u8 {
+        c - 55u8
+    } else if c >= 97u8 && c <= 102u8 {
+        c - 87u8
+    } else {
+        255u8
+    }
+}
+
+priv fn parse_hex(s: str) -> Option<u64> {
+    let t = s.trim()
+    let start: u64 = if t.starts_with("0x") || t.starts_with("0X") { 2 } else { 0 }
+    if start >= t.len() {
+        return .None
+    }
+    let val: u64 = 0
+    let i = start
+    while i < t.len() {
+        let d = hex_digit(t.byte(i))
+        if d == 255u8 {
+            return .None
+        }
+        val = val * 16 + d.to_u64()
+        i = i + 1
+    }
+    .Some(val)
+}
+
+priv fn first_u64(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 48u8 && c <= 57u8 {
+            let start = i
+            while i < s.len() {
+                let d = s.byte(i)
+                if d < 48u8 || d > 57u8 {
+                    break
+                }
+                i = i + 1
+            }
+            let chunk = s[start..i].clone()
+            return try { std.num.parse_u64(chunk)? } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow => 0,
+            }
+        }
+        i = i + 1
+    }
+    0
+}
+
+priv fn normalize_hex(s: str) -> str {
+    let t = s.trim()
+    let body = if t.starts_with("0x") || t.starts_with("0X") {
+        t[2..t.len()].clone()
+    } else {
+        t.clone()
+    }
+    ascii_upper(body)
+}
+
+priv fn os_field(txt: str, key: str) -> str {
+    let prefix = "$key="
+    for line in txt.lines() {
+        if line.starts_with(prefix) {
+            let raw = line[prefix.len()..line.len()].trim()
+            return raw.replace("\"", "").trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn get_os() -> str needs { std.sys.Fs } {
+    if read_opt("/etc/os-release") is .Some(txt) {
+        let name = os_field(txt, "NAME")
+        let version_id = os_field(txt, "VERSION_ID")
+        let pretty = os_field(txt, "PRETTY_NAME")
+        if !name.is_empty() && !version_id.is_empty() {
+            return "$name $version_id"
+        }
+        if !pretty.is_empty() {
+            return pretty
+        }
+        if !name.is_empty() {
+            return name
+        }
+    }
+    "Linux"
+}
+
+priv fn version_after_so(name: str) -> Option<str> {
+    let needle = ".so."
+    let idx = try { name.find(needle)? } catch {
+        std.NotFound => return .None,
+    }
+    let ver = name[(idx + 4)..name.len()].trim()
+    let parts = ver.split(".")
+    if parts.len() < 3 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < 3 {
+        let part = parts[i].clone()
+        let ok = try {
+            let _ = std.num.parse_u64(part)?
+            true
+        } catch {
+            std.Malformed { .. } => false,
+            std.Overflow => false,
+        }
+        if !ok {
+            return .None
+        }
+        i = i + 1
+    }
+    .Some("${parts[0]}.${parts[1]}.${parts[2]}")
+}
+
+priv fn lib_version(prefix: str) -> str needs { std.sys.Fs } {
+    let dirs = ["/usr/lib64", "/usr/lib", "/usr/lib/x86_64-linux-gnu"]
+    for dir in dirs {
+        let entries = try { std.sys.Fs.list(dir)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for e in entries {
+            if !e.name.starts_with(prefix) {
+                continue
+            }
+            let full = "$dir/${e.name}"
+            let fname = try {
+                let target = std.sys.Fs.read_link(full)?
+                basename(target)
+            } catch {
+                std.sys.IoError { .. } => e.name.clone(),
+            }
+            if version_after_so(fname) is .Some(v) {
+                return v
+            }
+        }
+    }
+    ""
+}
+
+priv fn cpu_info() -> CpuInfo needs { std.sys.Fs } {
+    let threads: u64 = 0
+    let model = ""
+    if read_opt("/proc/cpuinfo") is .Some(txt) {
+        for line in txt.lines() {
+            if line.starts_with("processor") {
+                threads = threads + 1
+            } else if line.starts_with("model name") && model.is_empty() {
+                let idx_opt: Option<u64> = try { .Some(line.find(":")?) } catch {
+                    std.NotFound => .None,
+                }
+                if idx_opt is .Some(idx) {
+                    model = line[(idx + 1)..line.len()].trim().clone()
+                }
+            }
+        }
+    }
+    CpuInfo { threads, model }
+}
+
+priv fn lookup_gpu_amd(device_upper: str, rev_upper: str) -> Option<str> needs { std.sys.Fs } {
+    let txt = match read_opt("/usr/share/libdrm/amdgpu.ids") {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let rev_match = ""
+    let first_match = ""
+    for line in txt.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") {
+            continue
+        }
+        let cols = t.split(",")
+        if cols.len() < 3 {
+            continue
+        }
+        let dev = ascii_upper(cols[0].trim())
+        if dev != device_upper {
+            continue
+        }
+        let nm = cols[2].trim().clone()
+        let rev = ascii_upper(cols[1].trim())
+        if rev == rev_upper {
+            rev_match = nm.clone()
+            break
+        }
+        if first_match.is_empty() {
+            first_match = nm
+        }
+    }
+    if !rev_match.is_empty() {
+        return .Some(rev_match)
+    }
+    if !first_match.is_empty() {
+        return .Some(first_match)
+    }
+    .None
+}
+
+priv fn brand_for(vendor_lower: str, vendor_raw: str) -> str {
+    if vendor_lower == "1002" {
+        return "AMD"
+    }
+    if vendor_lower == "8086" {
+        return "Intel"
+    }
+    if vendor_lower == "10de" {
+        return "NVIDIA"
+    }
+    let p = vendor_raw.split(",")
+    if !p.is_empty() && !p[0].trim().is_empty() {
+        return p[0].trim().clone()
+    }
+    vendor_raw.clone()
+}
+
+priv fn lookup_gpu_pci(vendor_upper: str, device_upper: str) -> str needs { std.sys.Fs } {
+    let vid = ascii_lower(vendor_upper)
+    let did = ascii_lower(device_upper)
+    let table = match read_opt("/usr/share/hwdata/pci.ids") {
+        .Some(t) => t,
+        .None => match read_opt("/usr/share/misc/pci.ids") {
+            .Some(t) => t,
+            .None => return "$vendor_upper:$device_upper",
+        },
+    }
+    let vneedle = "\n$vid  "
+    let vs: u64 = if table.starts_with("$vid  ") {
+        0
+    } else {
+        let pos = try { table.find(vneedle)? } catch {
+            std.NotFound => return "$vendor_upper:$device_upper",
+        }
+        pos + 1
+    }
+    let ve = try { table.find_from("\n", vs)? } catch {
+        std.NotFound => table.len(),
+    }
+    let vline = table[vs..ve].trim()
+    let vname = if vline.len() > vid.len() {
+        vline[(vid.len() + 2)..vline.len()].trim().clone()
+    } else {
+        vid.clone()
+    }
+    let brand = brand_for(vid, vname)
+    let dneedle = "\n\t$did  "
+    let dpos = try { table.find_from(dneedle, ve)? } catch {
+        std.NotFound => return brand,
+    }
+    let ds = dpos + 1
+    let de = try { table.find_from("\n", ds)? } catch {
+        std.NotFound => table.len(),
+    }
+    let dline = table[ds..de].trim()
+    if dline.len() <= did.len() {
+        return brand
+    }
+    let dname = dline[(did.len() + 2)..dline.len()].trim().clone()
+    "$brand $dname"
+}
+
+priv fn is_card_name(name: str) -> bool {
+    if !name.starts_with("card") || name.len() <= 4 {
+        return false
+    }
+    let i: u64 = 4
+    while i < name.len() {
+        let c = name.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn lookup_gpu(vendor_upper: str, device_upper: str, rev_upper: str) -> str needs { std.sys.Fs } {
+    if vendor_upper == "1002" {
+        if lookup_gpu_amd(device_upper, rev_upper) is .Some(name) {
+            return name
+        }
+    }
+    lookup_gpu_pci(vendor_upper, device_upper)
+}
+
+priv fn get_gpus() -> str needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("/sys/class/drm")? } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    let cards: Vec<str> = []
+    for e in entries {
+        if is_card_name(e.name) && !cards.contains(e.name) {
+            cards.push(e.name.clone())
+        }
+    }
+    cards.sort()
+    let names: Vec<str> = []
+    for c in cards {
+        let base = "/sys/class/drm/$c/device"
+        let vendor = normalize_hex(read_trim("$base/vendor"))
+        let device = normalize_hex(read_trim("$base/device"))
+        if vendor.is_empty() || device.is_empty() {
+            continue
+        }
+        let rev = normalize_hex(read_trim("$base/revision"))
+        let nm = lookup_gpu(vendor, device, rev)
+        if !nm.is_empty() && !names.contains(nm) {
+            names.push(nm)
+        }
+    }
+    std.text.join(names, ", ")
+}
+
+priv fn udev_dmi_memory_bytes() -> Option<u64> needs { std.sys.Fs } {
+    let txt = match read_opt("/run/udev/data/+dmi:id") {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let total: u64 = 0
+    let found = false
+    for line in txt.lines() {
+        if !line.starts_with("E:MEMORY_DEVICE_") {
+            continue
+        }
+        let i: u64 = 16
+        let digits = false
+        while i < line.len() {
+            let c = line.byte(i)
+            if c < 48u8 || c > 57u8 {
+                break
+            }
+            digits = true
+            i = i + 1
+        }
+        if !digits || i + 6 > line.len() {
+            continue
+        }
+        let suffix = line[i..(i + 6)].clone()
+        if suffix != "_SIZE=" {
+            continue
+        }
+        let raw = line[(i + 6)..line.len()].trim().clone()
+        let val = try { std.num.parse_u64(raw)? } catch {
+            std.Malformed { .. } => 0,
+            std.Overflow => 0,
+        }
+        if val > 0 {
+            total = total + val
+            found = true
+        }
+    }
+    if found { .Some(total) } else { .None }
+}
+
+priv fn dmi_memory_kb() -> Option<u64> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read("/sys/firmware/dmi/tables/DMI")? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let total_kb: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i + 4 <= data.len() {
+        let stype = data[i]
+        let slen = data[i + 1].to_u64()
+        if slen < 4 {
+            break
+        }
+        if stype == 17u8 && slen >= 14 && i + 14 <= data.len() {
+            let lo = data[i + 12].to_u64()
+            let hi = data[i + 13].to_u64()
+            let raw = lo | (hi << 8)
+            if raw != 0 && raw != 0xffff && raw != 0x7fff {
+                let mag = raw & 0x7fff
+                if (raw & 0x8000) != 0 {
+                    total_kb = total_kb + mag
+                } else {
+                    total_kb = total_kb + mag * 1024
+                }
+                found = true
+            }
+        }
+        let j = i + slen
+        if j + 1 >= data.len() {
+            break
+        }
+        let k = j
+        while k + 1 < data.len() && !(data[k] == 0u8 && data[k + 1] == 0u8) {
+            k = k + 1
+        }
+        if k + 1 >= data.len() {
+            break
+        }
+        i = k + 2
+    }
+    if found { .Some(total_kb) } else { .None }
+}
+
+priv fn memory_blocks_bytes() -> Option<u64> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("/sys/devices/system/memory")? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let block_size = match parse_hex(read_trim("/sys/devices/system/memory/block_size_bytes")) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if block_size == 0 {
+        return .None
+    }
+    let count: u64 = 0
+    for e in entries {
+        if !e.name.starts_with("memory") || e.name.len() <= 6 {
+            continue
+        }
+        let digits = true
+        let i: u64 = 6
+        while i < e.name.len() {
+            let c = e.name.byte(i)
+            if c < 48u8 || c > 57u8 {
+                digits = false
+                break
+            }
+            i = i + 1
+        }
+        if digits {
+            count = count + 1
+        }
+    }
+    if count == 0 { .None } else { .Some(count * block_size) }
+}
+
+priv fn fmt_tenths(tenths: u64) -> str {
+    let whole = tenths / 10
+    let frac = tenths % 10
+    if frac == 0 {
+        "$whole"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+priv fn get_memory() -> str needs { std.sys.Fs } {
+    let usable_kb = first_u64(match read_opt("/proc/meminfo") {
+        .Some(t) => t,
+        .None => "",
+    })
+    let usable_tenths = (usable_kb * 10 + 524288) / 1048576
+    let phys_tenths: u64 = 0
+    if udev_dmi_memory_bytes() is .Some(bytes) {
+        phys_tenths = (bytes * 10 + 536870912) / 1073741824
+    } else if dmi_memory_kb() is .Some(kb) {
+        phys_tenths = (kb * 10 + 524288) / 1048576
+    } else if memory_blocks_bytes() is .Some(bytes) {
+        phys_tenths = (bytes * 10 + 536870912) / 1073741824
+    }
+    if phys_tenths > usable_tenths {
+        "${fmt_tenths(phys_tenths)} GiB of RAM (${fmt_tenths(usable_tenths)} GiB usable)"
+    } else if usable_tenths > 0 {
+        "${fmt_tenths(usable_tenths)} GiB of usable RAM"
+    } else {
+        "Unknown amount of system memory"
+    }
+}
+
+priv fn get_platform() -> str needs { std.sys.Env } {
+    if env_opt("XDG_SESSION_TYPE") is .Some(v) {
+        let s = ascii_lower(v)
+        if s == "wayland" {
+            return "Wayland"
+        }
+        if s == "x11" {
+            return "X11"
+        }
+    }
+    if env_opt("WAYLAND_DISPLAY") is .Some(_) {
+        return "Wayland"
+    }
+    if env_opt("DISPLAY") is .Some(_) {
+        return "X11"
+    }
+    "Unknown"
+}
+
+priv fn is_64bit(kernel: str) -> bool needs { std.sys.Fs } {
+    if kernel.contains("x86_64") || kernel.contains("aarch64") || kernel.contains("riscv64") || kernel.contains("ppc64") || kernel.contains("s390x") {
+        return true
+    }
+    try { std.sys.Fs.exists("/lib64")? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    for a in args {
+        if a == "--help" || a == "-h" {
+            write_out(USAGE)
+            return 0
+        }
+        if a == "--version" || a == "-v" {
+            write_out("kinfo $VERSION\n")
+            return 0
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("Operating System: ${get_os()}\n")
+
+    let plasma = lib_version("libPlasma.so.")
+    if plasma.is_empty() {
+        out.push_str("KDE Plasma Version: unknown\n")
+    } else {
+        out.push_str("KDE Plasma Version: $plasma\n")
+    }
+
+    let kf = lib_version("libKF6CoreAddons.so.")
+    if kf.is_empty() {
+        out.push_str("KDE Frameworks Version: unknown\n")
+    } else {
+        out.push_str("KDE Frameworks Version: $kf\n")
+    }
+
+    let qt = lib_version("libQt6Core.so.")
+    if qt.is_empty() {
+        out.push_str("Qt Version: unknown\n")
+    } else {
+        out.push_str("Qt Version: $qt\n")
+    }
+
+    let kernel = read_trim("/proc/sys/kernel/osrelease")
+    if is_64bit(kernel) {
+        out.push_str("Kernel Version: $kernel (64-bit)\n")
+    } else {
+        out.push_str("Kernel Version: $kernel\n")
+    }
+    out.push_str("Graphics Platform: ${get_platform()}\n")
+
+    let cpu = cpu_info()
+    if cpu.threads > 0 {
+        if cpu.model.is_empty() {
+            out.push_str("Processors: ${cpu.threads}\n")
+        } else {
+            out.push_str("Processors: ${cpu.threads} × ${cpu.model}\n")
+        }
+    }
+    out.push_str("Memory: ${get_memory()}\n")
+
+    let gpu = get_gpus()
+    if !gpu.is_empty() {
+        out.push_str("Graphics Processor: $gpu\n")
+    }
+
+    try { std.sys.Stdio.write_out(out.view_of())? } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+test "parse_hex accepts 0x-prefixed sysfs values" {
+    assert parse_hex("0x1002") == .Some(4098)
+    assert parse_hex("8000000") == .Some(134217728)
+    assert parse_hex("nope") == .None
+}
+
+test "first_u64 finds MemTotal in meminfo" {
+    assert first_u64("MemTotal:       63539956 kB") == 63539956
+}
+
+test "fmt_tenths trims trailing zero" {
+    assert fmt_tenths(640) == "64"
+    assert fmt_tenths(606) == "60.6"
+}
+
+test "os_field strips quotes and picks NAME/VERSION_ID" {
+    let txt = "NAME=\"Fedora Linux\"\nVERSION_ID=45\nPRETTY_NAME=\"Fedora Linux 45 (KDE)\"\n"
+    assert os_field(txt, "NAME") == "Fedora Linux"
+    assert os_field(txt, "VERSION_ID") == "45"
+    assert os_field(txt, "PRETTY_NAME") == "Fedora Linux 45 (KDE)"
+}
+
+test "is_card_name accepts card1 and rejects connectors" {
+    assert is_card_name("card1")
+    assert !is_card_name("card1-DP-1")
+    assert !is_card_name("renderD128")
+}

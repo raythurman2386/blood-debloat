@@ -12,5 +12,8 @@ Workspace {
         "packages/mintstick",
         "packages/mintinstall",
         "packages/sticky",
+        "packages/kinfo",
+        "packages/xdg-mime",
+        "packages/xdg-settings",
     ]
 }

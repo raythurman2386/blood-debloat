@@ -1,0 +1,1202 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood drop-in replacement for `/usr/bin/xdg-settings` (1,608 lines of `/bin/sh`).
+//!
+//! Handles the two standard properties (`default-web-browser` and
+//! `default-url-scheme-handler`) for KDE Plasma and generic XDG desktops
+//! directly from `mimeapps.list`, `kdeglobals`, `emaildefaults` and
+//! `.desktop` files.
+namespace xdg_settings
+
+const VERSION: str = "0.1.0 (blood-debloat)"
+
+const USAGE: str = r#"   xdg-settings - get various settings from the desktop
+   environment
+
+Synopsis
+
+   xdg-settings { get | check | set } {property} [subproperty]
+   [value]
+
+   xdg-settings { --help | --list | --manual | --version }
+
+"#
+
+const MANUAL: str = USAGE
+
+const LIST_TEXT: str = r#"Known properties:
+  default-url-scheme-handler    Default handler for URL scheme
+  default-web-browser           Default web browser
+"#
+
+struct Paths {
+    config_home: str,
+    data_home: str,
+    config_dirs: Vec<str>,
+    data_dirs: Vec<str>,
+    path_env: str,
+}
+
+struct Candidate {
+    pref: i64,
+    app: str,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn err_syntax(msg: str) needs { std.sys.Stdio } {
+    if !msg.is_empty() {
+        write_err("xdg-settings: $msg")
+        write_err("Try 'xdg-settings --help' for more information.")
+    } else {
+        write_out(USAGE)
+        write_out("Use 'man xdg-settings' or 'xdg-settings --manual' for additional info.\n")
+    }
+}
+
+priv fn err_failed(msg: str) needs { std.sys.Stdio } {
+    if !msg.is_empty() {
+        write_err("xdg-settings: $msg")
+    }
+}
+
+priv fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn env_opt(key: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+priv fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    match env_opt(key) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn basename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() {
+        path.clone()
+    } else {
+        parts[parts.len() - 1].clone()
+    }
+}
+
+priv fn split_colon(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.split(":") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+priv fn get_paths() -> Paths needs { std.sys.Env } {
+    let home = env_or("HOME", "/")
+    let config_home = env_or("XDG_CONFIG_HOME", "$home/.config")
+    let data_home = env_or("XDG_DATA_HOME", "$home/.local/share")
+    let config_dirs = split_colon(env_or("XDG_CONFIG_DIRS", "/etc/xdg"))
+    let data_dirs = split_colon(env_or("XDG_DATA_DIRS", "/usr/local/share:/usr/share"))
+    let path_env = env_or("PATH", "/usr/local/bin:/usr/bin:/bin")
+    Paths { config_home, data_home, config_dirs, data_dirs, path_env }
+}
+
+priv fn exists_ok(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn resolve_exec(word: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let w = word.trim().replace("\"", "")
+    if w.is_empty() {
+        return ""
+    }
+    if w.contains("/") {
+        if exists_ok(w) {
+            return try { std.sys.Fs.resolve(w)? } catch {
+                std.sys.IoError { .. } => w.clone(),
+            }
+        }
+        return ""
+    }
+    let paths = get_paths()
+    for dir in split_colon(paths.path_env) {
+        let p = "$dir/$w"
+        if exists_ok(p) {
+            return try { std.sys.Fs.resolve(p)? } catch {
+                std.sys.IoError { .. } => p.clone(),
+            }
+        }
+    }
+    ""
+}
+
+priv fn first_word(s: str) -> str {
+    for part in s.split(" ") {
+        let t = part.trim()
+        if !t.is_empty() && !t.starts_with("%") {
+            return t.clone()
+        }
+    }
+    ""
+}
+
+priv fn desktop_exec_line(txt: str) -> Option<str> {
+    for line in txt.lines() {
+        let t = line.trim()
+        if t.starts_with("Exec") {
+            let idx: Option<u64> = try { .Some(t.find("=")?) } catch {
+                std.NotFound => .None,
+            }
+            if idx is .Some(i) {
+                let key = t[0..i].trim()
+                if key == "Exec" || key.starts_with("Exec[") {
+                    return .Some(t[(i + 1)..t.len()].trim().clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn desktop_hidden(txt: str) -> bool {
+    for line in txt.lines() {
+        let t = line.trim()
+        if t == "NoDisplay=true" || t == "Hidden=true" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn desktop_file_path(app: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let paths = get_paths()
+    let dirs: Vec<str> = []
+    dirs.push("${paths.data_home}/applications")
+    for d in paths.data_dirs {
+        dirs.push("$d/applications")
+    }
+    for dir in dirs {
+        let direct = "$dir/$app"
+        if exists_ok(direct) {
+            return .Some(direct)
+        }
+        let entries = try { std.sys.Fs.list(dir)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for e in entries {
+            if e.kind == std.sys.FileKind.Dir {
+                let nested = "$dir/${e.name}/$app"
+                if exists_ok(nested) {
+                    return .Some(nested)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn desktop_binary(app: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = match desktop_file_path(app) {
+        .Some(p) => p,
+        .None => return "",
+    }
+    let txt = match read_opt(path) {
+        .Some(t) => t,
+        .None => return "",
+    }
+    match desktop_exec_line(txt) {
+        .Some(exec) => resolve_exec(first_word(exec)),
+        .None => "",
+    }
+}
+
+priv fn binary_to_desktop_file(bin: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let resolved = resolve_exec(bin)
+    if resolved.is_empty() {
+        return ""
+    }
+    let paths = get_paths()
+    let dirs: Vec<str> = []
+    dirs.push("${paths.data_home}/applications")
+    for d in paths.data_dirs {
+        dirs.push("$d/applications")
+    }
+    for dir in dirs {
+        let direct_files: Vec<str> = []
+        let sub_dirs: Vec<str> = []
+        let entries = try { std.sys.Fs.list(dir)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for e in entries {
+            if e.kind == std.sys.FileKind.Dir {
+                sub_dirs.push(e.name.clone())
+            } else if e.name.ends_with(".desktop") {
+                direct_files.push(e.name.clone())
+            }
+        }
+        direct_files.sort()
+        sub_dirs.sort()
+        for f in direct_files {
+            let p = "$dir/$f"
+            if desktop_matches_binary(p, resolved.clone()) {
+                return p
+            }
+        }
+        for sd in sub_dirs {
+            let sdir = "$dir/$sd"
+            let sub_entries = try { std.sys.Fs.list(sdir)? } catch {
+                std.sys.IoError { .. } => continue,
+            }
+            let sub_files: Vec<str> = []
+            for e in sub_entries {
+                if e.kind != std.sys.FileKind.Dir && e.name.ends_with(".desktop") {
+                    sub_files.push(e.name.clone())
+                }
+            }
+            sub_files.sort()
+            for f in sub_files {
+                let p = "$sdir/$f"
+                if desktop_matches_binary(p, resolved.clone()) {
+                    return p
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn desktop_matches_binary(path: str, resolved: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let txt = match read_opt(path) {
+        .Some(t) => t,
+        .None => return false,
+    }
+    if desktop_hidden(txt) {
+        return false
+    }
+    match desktop_exec_line(txt) {
+        .Some(exec) => {
+            let cmd = resolve_exec(first_word(exec))
+            !cmd.is_empty() && cmd == resolved
+        }
+        .None => false,
+    }
+}
+
+priv fn is_kde() -> bool needs { std.sys.Env } {
+    if env_opt("KDE_FULL_SESSION") is .Some(_) {
+        return true
+    }
+    if env_opt("KDE_SESSION_VERSION") is .Some(_) {
+        return true
+    }
+    if env_opt("XDG_CURRENT_DESKTOP") is .Some(cd) {
+        for part in cd.split(":") {
+            if ascii_lower(part.trim()) == "kde" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn update_kde_cache() needs { std.sys.Process, std.sys.Env } {
+    let bin = if env_or("KDE_SESSION_VERSION", "6") == "5" {
+        "kbuildsycoca5"
+    } else {
+        "kbuildsycoca6"
+    }
+    let cmd = std.sys.command(bin)
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    try {
+        let _ = std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MIME default lookup (same rules as xdg-mime query default)
+// ---------------------------------------------------------------------------
+
+priv fn desktop_prefixes() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if env_opt("XDG_CURRENT_DESKTOP") is .Some(cd) {
+        for part in cd.split(":") {
+            let t = part.trim()
+            if !t.is_empty() {
+                let p = "${ascii_lower(t)}-"
+                if !out.contains(p) {
+                    out.push(p)
+                }
+            }
+        }
+    }
+    out.push("")
+    out
+}
+
+priv fn parse_mimeapps_default(txt: str, mime: str) -> Option<str> {
+    let in_default = false
+    let prefix = "$mime="
+    for raw in txt.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[Default Applications]") {
+            in_default = true
+            continue
+        }
+        if line.starts_with("[") {
+            in_default = false
+            continue
+        }
+        if in_default && line.starts_with(prefix) {
+            let val = line[prefix.len()..line.len()].trim()
+            if !val.is_empty() {
+                return .Some(val.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn first_desktop_in_value(value: str) -> str {
+    for part in value.split(";") {
+        let t = part.trim()
+        if !t.is_empty() {
+            return t.clone()
+        }
+    }
+    ""
+}
+
+priv fn parse_key_anywhere(txt: str, mime: str) -> Option<str> {
+    let prefix = "$mime="
+    for raw in txt.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with(prefix) {
+            let val = line[prefix.len()..line.len()].trim()
+            let app = first_desktop_in_value(val)
+            if !app.is_empty() {
+                return .Some(app)
+            }
+        }
+    }
+    .None
+}
+
+priv fn desktop_candidate(txt: str, mime: str) -> (bool, i64) {
+    let matched = false
+    let pref: i64 = 0
+    let mneedle = "MimeType="
+    let pneedle = "InitialPreference="
+    for raw in txt.lines() {
+        let line = raw.trim()
+        if line.starts_with(mneedle) {
+            let val = line[mneedle.len()..line.len()].trim()
+            for item in val.split(";") {
+                if item.trim() == mime {
+                    matched = true
+                    break
+                }
+            }
+        } else if line.starts_with(pneedle) {
+            let raw_pref = line[pneedle.len()..line.len()].trim().clone()
+            pref = try { std.num.parse_i64(raw_pref)? } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow => 0,
+            }
+        }
+    }
+    (matched, pref)
+}
+
+priv fn scan_desktops_for_mime(dir: str, mime: str) -> Option<Candidate> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let files: Vec<str> = []
+    let dirs: Vec<str> = []
+    for e in entries {
+        if e.kind == std.sys.FileKind.Dir {
+            dirs.push(e.name.clone())
+        } else if e.name.ends_with(".desktop") {
+            files.push(e.name.clone())
+        }
+    }
+    files.sort()
+    dirs.sort()
+    let best: Option<Candidate> = .None
+    for f in files {
+        let path = "$dir/$f"
+        let txt = match read_opt(path) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let (matched, pref) = desktop_candidate(txt, mime)
+        if matched {
+            let take = match best {
+                .Some(b) => pref > b.pref,
+                .None => true,
+            }
+            if take {
+                best = .Some(Candidate { pref, app: f.clone() })
+            }
+        }
+    }
+    for d in dirs {
+        let sub = scan_desktops_for_mime("$dir/$d", mime)
+        if sub is .Some(c) {
+            let take = match best {
+                .Some(b) => c.pref > b.pref,
+                .None => true,
+            }
+            if take {
+                best = .Some(c)
+            }
+        }
+    }
+    best
+}
+
+priv fn find_default(mime: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let paths = get_paths()
+    let prefixes = desktop_prefixes()
+    let config_dirs: Vec<str> = []
+    config_dirs.push(paths.config_home.clone())
+    for d in paths.config_dirs {
+        config_dirs.push(d.clone())
+    }
+    let app_dirs: Vec<str> = []
+    app_dirs.push("${paths.data_home}/applications")
+    for d in paths.data_dirs {
+        app_dirs.push("$d/applications")
+    }
+
+    for dir in config_dirs {
+        for pre in prefixes {
+            let f = "$dir/${pre}mimeapps.list"
+            if read_opt(f) is .Some(txt) {
+                if parse_mimeapps_default(txt, mime) is .Some(raw) {
+                    for app in raw.split(";") {
+                        let a = app.trim().clone()
+                        if !a.is_empty() && !desktop_binary(a).is_empty() {
+                            return a
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for dir in app_dirs {
+        for pre in prefixes {
+            let f = "$dir/${pre}mimeapps.list"
+            if read_opt(f) is .Some(txt) {
+                if parse_mimeapps_default(txt, mime) is .Some(raw) {
+                    for app in raw.split(";") {
+                        let a = app.trim().clone()
+                        if !a.is_empty() && !desktop_binary(a).is_empty() {
+                            return a
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let menu_prefix = env_or("XDG_MENU_PREFIX", "")
+    let cache_prefixes: Vec<str> = []
+    if !menu_prefix.is_empty() {
+        cache_prefixes.push(menu_prefix.clone())
+    }
+    cache_prefixes.push("")
+    for dir in app_dirs {
+        for pfx in cache_prefixes {
+            let f1 = "$dir/${pfx}defaults.list"
+            if read_opt(f1) is .Some(txt) {
+                if parse_key_anywhere(txt, mime) is .Some(app) {
+                    return app
+                }
+            }
+            let f2 = "$dir/${pfx}mimeinfo.cache"
+            if read_opt(f2) is .Some(txt) {
+                if parse_key_anywhere(txt, mime) is .Some(app) {
+                    return app
+                }
+            }
+        }
+    }
+
+    let best: Option<Candidate> = .None
+    for dir in app_dirs {
+        if scan_desktops_for_mime(dir, mime) is .Some(c) {
+            let take = match best {
+                .Some(b) => c.pref > b.pref,
+                .None => true,
+            }
+            if take {
+                best = .Some(c)
+            }
+        }
+    }
+    match best {
+        .Some(c) => c.app,
+        .None => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// mimeapps.list / desktop file updates
+// ---------------------------------------------------------------------------
+
+priv fn find_section(lines: Vec<str>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < lines.len() {
+        if lines[i].trim() == name {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn update_mimeapps_text(txt: str, mime: str, app: str) -> str {
+    let lines: Vec<str> = []
+    for l in txt.lines() {
+        lines.push(l.clone())
+    }
+    let prefix = "$mime="
+    let newline = "$mime=$app"
+    let section_idx = find_section(lines, "[Default Applications]")
+    let out: Vec<str> = []
+    if section_idx is .Some(_) {
+        let in_default = false
+        let inserted = false
+        let i: u64 = 0
+        while i < lines.len() {
+            let line = lines[i].clone()
+            let t = line.trim()
+            if in_default && line.starts_with("[") {
+                if !inserted {
+                    out.push(newline.clone())
+                    inserted = true
+                }
+                in_default = false
+                out.push(line.clone())
+            } else if t == "[Default Applications]" {
+                in_default = true
+                out.push(line.clone())
+            } else if in_default && !inserted && t.starts_with(prefix) {
+                out.push(newline.clone())
+                inserted = true
+            } else {
+                out.push(line.clone())
+            }
+            i = i + 1
+        }
+        if in_default && !inserted {
+            out.push(newline.clone())
+        }
+    } else {
+        let has_content = !txt.trim().is_empty()
+        let i: u64 = 0
+        while i < lines.len() {
+            out.push(lines[i].clone())
+            i = i + 1
+        }
+        if has_content {
+            out.push("")
+        }
+        out.push("[Default Applications]".clone())
+        out.push(newline.clone())
+    }
+    let joined = std.text.join(out, "\n")
+    "$joined\n"
+}
+
+priv fn fix_local_desktop_file(app: str, mime: str) needs { std.sys.Fs, std.sys.Env } {
+    let paths = get_paths()
+    let file = "${paths.data_home}/applications/$app"
+    let txt = match read_opt(file) {
+        .Some(t) => t,
+        .None => return,
+    }
+    let lines: Vec<str> = []
+    for l in txt.lines() {
+        lines.push(l.clone())
+    }
+    let found = false
+    let has_mime = false
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        let t = line.trim()
+        if t.starts_with("MimeType=") {
+            let val = t[9..t.len()].trim()
+            for item in val.split(";") {
+                if item.trim() == mime {
+                    has_mime = true
+                }
+            }
+            if !has_mime {
+                out.push("MimeType=$mime;$val".clone())
+            } else {
+                out.push(line.clone())
+            }
+            found = true
+        } else {
+            out.push(line.clone())
+        }
+        i = i + 1
+    }
+    if !found {
+        out.push("MimeType=$mime;".clone())
+    }
+    if has_mime {
+        return
+    }
+    let joined = std.text.join(out, "\n")
+    try { std.sys.write_text(file, "$joined\n")? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn set_default_mime(mime: str, app: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let orig = find_default(mime)
+    fix_local_desktop_file(app, mime)
+    let paths = get_paths()
+    let file = "${paths.config_home}/mimeapps.list"
+    try { std.sys.Fs.make_dir_all(paths.config_home.clone())? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let existing = match read_opt(file) {
+        .Some(t) => t,
+        .None => "",
+    }
+    let updated = update_mimeapps_text(existing, mime, app)
+    try { std.sys.write_text(file, updated)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let now = find_default(mime)
+    if now != app {
+        if !orig.is_empty() {
+            let cur = match read_opt("${paths.config_home}/mimeapps.list") {
+                .Some(t) => t,
+                .None => "",
+            }
+            let restored = update_mimeapps_text(cur, mime, orig)
+            try { std.sys.write_text("${paths.config_home}/mimeapps.list", restored)? } catch {
+                std.sys.IoError { .. } => {}
+            }
+        }
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// KDE config files (kdeglobals / emaildefaults)
+// ---------------------------------------------------------------------------
+
+priv fn ini_get(txt: str, section: str, key: str) -> str {
+    let target = "[$section]"
+    let prefix = "$key="
+    let in_section = false
+    for raw in txt.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[") {
+            in_section = line == target
+            continue
+        }
+        if in_section && line.starts_with(prefix) {
+            return line[prefix.len()..line.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn ini_set(txt: str, section: str, key: str, value: str) -> str {
+    let lines: Vec<str> = []
+    for l in txt.lines() {
+        lines.push(l.clone())
+    }
+    let target = "[$section]"
+    let prefix = "$key="
+    let newline = "$key=$value"
+    let out: Vec<str> = []
+    let in_section = false
+    let section_found = false
+    let inserted = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        let t = line.trim()
+        if in_section && line.starts_with("[") {
+            if !inserted {
+                out.push(newline.clone())
+                inserted = true
+            }
+            in_section = false
+            out.push(line.clone())
+        } else if t == target {
+            in_section = true
+            section_found = true
+            out.push(line.clone())
+        } else if in_section && !inserted && t.starts_with(prefix) {
+            out.push(newline.clone())
+            inserted = true
+        } else {
+            out.push(line.clone())
+        }
+        i = i + 1
+    }
+    if in_section && !inserted {
+        out.push(newline.clone())
+        inserted = true
+    }
+    if !section_found {
+        if !txt.trim().is_empty() {
+            out.push("")
+        }
+        out.push(target)
+        out.push(newline)
+    }
+    let joined = std.text.join(out, "\n")
+    "$joined\n"
+}
+
+priv fn kde_read(file: str, section: str, key: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let paths = get_paths()
+    let path = "${paths.config_home}/$file"
+    match read_opt(path) {
+        .Some(txt) => ini_get(txt, section, key),
+        .None => "",
+    }
+}
+
+priv fn kde_write(file: str, section: str, key: str, value: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let paths = get_paths()
+    let path = "${paths.config_home}/$file"
+    try { std.sys.Fs.make_dir_all(paths.config_home.clone())? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let txt = match read_opt(path) {
+        .Some(t) => t,
+        .None => "",
+    }
+    let updated = ini_set(txt, section, key, value)
+    try { std.sys.write_text(path, updated)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Desktop settings logic
+// ---------------------------------------------------------------------------
+
+priv fn read_kde_browser() -> str needs { std.sys.Fs, std.sys.Env } {
+    let ret = find_default("x-scheme-handler/http")
+    if !ret.is_empty() {
+        return ret
+    }
+    kde_read("kdeglobals", "General", "BrowserApplication")
+}
+
+priv fn resolve_kde_browser_desktop(browser: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if browser.is_empty() {
+        return ""
+    }
+    if browser.starts_with("!") {
+        let target = browser[1..browser.len()].clone()
+        let path = binary_to_desktop_file(target)
+        return basename(path)
+    }
+    browser.clone()
+}
+
+priv fn resolve_kde_browser(browser: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if browser.is_empty() {
+        return ""
+    }
+    if browser.starts_with("!") {
+        return browser[1..browser.len()].clone()
+    }
+    desktop_binary(browser)
+}
+
+priv fn get_browser_kde() -> str needs { std.sys.Fs, std.sys.Env } {
+    let browser = read_kde_browser()
+    if browser.is_empty() {
+        return find_default("text/html")
+    }
+    resolve_kde_browser_desktop(browser)
+}
+
+priv fn get_browser_generic() -> str needs { std.sys.Fs, std.sys.Env } {
+    if env_opt("BROWSER") is .Some(b) {
+        let first = b.split(":")[0].trim().clone()
+        let desktop = binary_to_desktop_file(first)
+        if !desktop.is_empty() {
+            return basename(desktop)
+        }
+    }
+    let http = find_default("x-scheme-handler/http")
+    if !http.is_empty() {
+        return http
+    }
+    let via = binary_to_desktop_file("x-www-browser")
+    if !via.is_empty() {
+        return basename(via)
+    }
+    ""
+}
+
+priv fn get_scheme_kde(scheme: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if scheme == "mailto" {
+        let raw = kde_read("emaildefaults", "PROFILE_Default", "EmailClient")
+        let handler = first_word(raw)
+        if !handler.is_empty() {
+            let desktop = binary_to_desktop_file(handler)
+            if !desktop.is_empty() {
+                return basename(desktop)
+            }
+        }
+    }
+    find_default("x-scheme-handler/$scheme")
+}
+
+priv fn get_scheme_generic(scheme: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if env_opt("BROWSER") is .Some(_) && (scheme == "http" || scheme == "https") {
+        return get_browser_generic()
+    }
+    find_default("x-scheme-handler/$scheme")
+}
+
+priv fn check_desktop_name(app: str) -> bool {
+    if app.is_empty() || app.contains("/") || !app.ends_with(".desktop") {
+        return false
+    }
+    true
+}
+
+priv fn check_browser_kde(app: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let expected = desktop_binary(app)
+    if expected.is_empty() {
+        return false
+    }
+    let browser = read_kde_browser()
+    let binary = resolve_kde_browser(browser)
+    if !binary.is_empty() && binary != expected {
+        return false
+    }
+    let html_app = find_default("text/html")
+    let html_bin = desktop_binary(html_app)
+    html_bin == expected
+}
+
+priv fn check_browser_generic(app: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let current = get_browser_generic()
+    if app != current {
+        return false
+    }
+    let html = find_default("text/html")
+    if app != html {
+        return false
+    }
+    let https = get_scheme_generic("https")
+    app == https
+}
+
+priv fn check_scheme_kde(scheme: str, app: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let expected = desktop_binary(app)
+    if expected.is_empty() {
+        return false
+    }
+    if scheme == "mailto" {
+        let raw = kde_read("emaildefaults", "PROFILE_Default", "EmailClient")
+        let handler = first_word(raw)
+        let binary = resolve_exec(handler)
+        return !binary.is_empty() && binary == expected
+    }
+    let handler = find_default("x-scheme-handler/$scheme")
+    desktop_binary(handler) == expected
+}
+
+priv fn check_scheme_generic(scheme: str, app: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if desktop_binary(app).is_empty() {
+        return false
+    }
+    let handler = get_scheme_generic(scheme)
+    handler == app
+}
+
+priv fn set_browser_kde(app: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if !set_default_mime("x-scheme-handler/http", app) {
+        err_failed("failed to set default browser")
+        return 4
+    }
+    if !set_default_mime("x-scheme-handler/https", app) {
+        err_failed("failed to set default browser")
+        return 4
+    }
+    if !set_default_mime("text/html", app) {
+        err_failed("failed to set default browser")
+        return 4
+    }
+    if !kde_write("kdeglobals", "General", "BrowserApplication", app) {
+        err_failed("failed to update kdeglobals")
+        return 4
+    }
+    update_kde_cache()
+    0
+}
+
+priv fn set_browser_generic(app: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if env_opt("BROWSER") is .Some(_) {
+        err_failed("$$BROWSER is set and can't be changed with xdg-settings")
+        return 4
+    }
+    if desktop_binary(app).is_empty() {
+        err_failed("desktop file '$app' not found")
+        return 2
+    }
+    if !set_default_mime("text/html", app) {
+        return 4
+    }
+    let protos = ["http", "https", "about", "unknown"]
+    for p in protos {
+        if !set_default_mime("x-scheme-handler/$p", app) {
+            return 4
+        }
+    }
+    update_kde_cache()
+    0
+}
+
+priv fn set_scheme_kde(scheme: str, app: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !set_default_mime("x-scheme-handler/$scheme", app) {
+        return 4
+    }
+    if scheme == "mailto" {
+        let binary = desktop_binary(app)
+        if binary.is_empty() {
+            return 2
+        }
+        if !kde_write("emaildefaults", "PROFILE_Default", "EmailClient", binary) {
+            return 4
+        }
+    }
+    update_kde_cache()
+    0
+}
+
+priv fn set_scheme_generic(scheme: str, app: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if env_opt("BROWSER") is .Some(_) && (scheme == "http" || scheme == "https") {
+        err_failed("$$BROWSER is set and can't be changed with xdg-settings")
+        return 4
+    }
+    if desktop_binary(app).is_empty() {
+        err_failed("desktop file '$app' not found")
+        return 2
+    }
+    if !set_default_mime("x-scheme-handler/$scheme", app) {
+        return 4
+    }
+    update_kde_cache()
+    0
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    for a in args {
+        if a == "--help" || a == "-h" {
+            write_out(USAGE)
+            write_out("Use 'man xdg-settings' or 'xdg-settings --manual' for additional info.\n")
+            return 0
+        }
+        if a == "--manual" {
+            write_out(MANUAL)
+            return 0
+        }
+        if a == "--version" || a == "-v" {
+            write_out("xdg-settings $VERSION\n")
+            return 0
+        }
+        if a == "--list" {
+            write_out(LIST_TEXT)
+            return 0
+        }
+    }
+    let filtered: Vec<str> = []
+    for a in args {
+        if a == "--" {
+            continue
+        }
+        filtered.push(a.clone())
+    }
+    if filtered.is_empty() || filtered[0].is_empty() {
+        err_syntax("")
+        return 1
+    }
+    if filtered.len() < 2 || filtered[1].is_empty() {
+        err_syntax("")
+        return 1
+    }
+    let op = filtered[0].clone()
+    let parm = filtered[1].clone()
+    if op != "get" && op != "check" && op != "set" {
+        err_syntax("invalid operation")
+        return 1
+    }
+    if op != "get" && (filtered.len() < 3 || filtered[2].is_empty()) {
+        err_syntax("")
+        return 1
+    }
+    let kde = is_kde()
+
+    if parm == "default-web-browser" {
+        if op == "get" {
+            if kde {
+                let v = get_browser_kde()
+                if !v.is_empty() {
+                    write_out("$v\n")
+                }
+            } else {
+                let v = get_browser_generic()
+                if !v.is_empty() {
+                    write_out("$v\n")
+                }
+            }
+            return 0
+        }
+        if filtered.len() < 3 {
+            err_syntax("")
+            return 1
+        }
+        let app = filtered[2].clone()
+        if !check_desktop_name(app) {
+            err_syntax("invalid application name")
+            return 1
+        }
+        if op == "check" {
+            let ok = if kde { check_browser_kde(app) } else { check_browser_generic(app) }
+            if ok { write_out("yes\n") } else { write_out("no\n") }
+            return 0
+        }
+        if kde { return set_browser_kde(app) }
+        return set_browser_generic(app)
+    }
+
+    if parm == "default-url-scheme-handler" {
+        if filtered.len() < 3 || filtered[2].is_empty() {
+            err_syntax("")
+            return 1
+        }
+        let scheme = filtered[2].clone()
+        if op == "get" {
+            let v = if kde { get_scheme_kde(scheme) } else { get_scheme_generic(scheme) }
+            if !v.is_empty() {
+                write_out("$v\n")
+            }
+            return 0
+        }
+        if filtered.len() < 4 || filtered[3].is_empty() {
+            err_syntax("")
+            return 1
+        }
+        let app = filtered[3].clone()
+        if !check_desktop_name(app) {
+            err_syntax("invalid application name")
+            return 1
+        }
+        if op == "check" {
+            let ok = if kde { check_scheme_kde(scheme, app) } else { check_scheme_generic(scheme, app) }
+            if ok { write_out("yes\n") } else { write_out("no\n") }
+            return 0
+        }
+        if kde { return set_scheme_kde(scheme, app) }
+        return set_scheme_generic(scheme, app)
+    }
+
+    err_syntax("unknown property '$parm'")
+    1
+}
+
+test "ini_get and ini_set round-trip kdeglobals-style files" {
+    let txt = "[Colors]\nBackground=1,1,1\n\n[General]\nBrowserApplication=old.desktop\n"
+    assert ini_get(txt, "General", "BrowserApplication") == "old.desktop"
+    let updated = ini_set(txt, "General", "BrowserApplication", "new.desktop")
+    assert ini_get(updated, "General", "BrowserApplication") == "new.desktop"
+    assert updated.contains("[Colors]")
+    let created = ini_set("", "PROFILE_Default", "EmailClient", "/usr/bin/thunderbird")
+    assert ini_get(created, "PROFILE_Default", "EmailClient") == "/usr/bin/thunderbird"
+}
+
+test "check_desktop_name rejects paths and extensions" {
+    assert check_desktop_name("firefox.desktop")
+    assert !check_desktop_name("firefox")
+    assert !check_desktop_name("dir/firefox.desktop")
+}
+
+test "update_mimeapps_text updates the requested key" {
+    let txt = "[Default Applications]\ntext/html=old.desktop\n"
+    let updated = update_mimeapps_text(txt, "text/html", "new.desktop")
+    assert updated.contains("text/html=new.desktop")
+    assert !updated.contains("text/html=old.desktop")
+}

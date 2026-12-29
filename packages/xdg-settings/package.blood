@@ -1,0 +1,7 @@
+Package {
+    name: "xdg_settings"
+    version: "0.1.0"
+    src: "src"
+    entry: "xdg_settings.main"
+    caps: [.Fs, .Stdio, .Env, .Process]
+}

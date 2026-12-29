@@ -167,7 +167,7 @@ priv fn resolve_local_mime(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
-priv fn lookup_in_mimeapps(file_path: str, mime: str) -> Option<str> needs { std.sys.Fs } {
+priv fn lookup_in_mimeapps(file_path: str, mime: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let txt = match read_file_opt(file_path) {
         .Some(s) => s,
         .None => return .None,
@@ -190,14 +190,21 @@ priv fn lookup_in_mimeapps(file_path: str, mime: str) -> Option<str> needs { std
         if line.starts_with(prefix) {
             let rhs = line[prefix.len()..line.len()].trim()
             let apps = rhs.split(";")
-            if !apps.is_empty() && !apps[0].trim().is_empty() {
-                let first = apps[0].trim()
+            for a in apps {
+                let first = a.trim()
+                if first.is_empty() {
+                    continue
+                }
+                if find_desktop_file(first) is .None {
+                    continue
+                }
                 if in_default {
-                    return .Some(first)
+                    return .Some(first.clone())
                 }
                 if in_added && added_match.is_none() {
-                    added_match = .Some(first)
+                    added_match = .Some(first.clone())
                 }
+                break
             }
         }
     }
@@ -208,20 +215,56 @@ priv fn find_desktop_for_mime(mime: str) -> Option<str> needs { std.sys.Fs, std.
     let home = env_or("HOME", "/root")
     let cfg_home = env_or("XDG_CONFIG_HOME", "$home/.config")
     let data_home = env_or("XDG_DATA_HOME", "$home/.local/share")
-    let desktop = ascii_lower(env_or("XDG_CURRENT_DESKTOP", ""))
+    let desktop_raw = env_or("XDG_CURRENT_DESKTOP", "")
+
+    // Desktop-specific mimeapps first (e.g. kde-mimeapps.list), then generic.
+    let prefixes: Vec<str> = []
+    for part in desktop_raw.split(":") {
+        let t = part.trim()
+        if !t.is_empty() {
+            let p = "${ascii_lower(t)}-"
+            if !prefixes.contains(p) {
+                prefixes.push(p)
+            }
+        }
+    }
+    prefixes.push("")
+
+    let cdirs: Vec<str> = []
+    cdirs.push(cfg_home.clone())
+    for d in env_or("XDG_CONFIG_DIRS", "/etc/xdg").split(":") {
+        let t = d.trim()
+        if !t.is_empty() && !cdirs.contains(t) {
+            cdirs.push(t.clone())
+        }
+    }
+    let adirs: Vec<str> = []
+    adirs.push("${data_home}/applications")
+    for d in env_or("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":") {
+        let t = d.trim()
+        if !t.is_empty() {
+            let appdir = "$t/applications"
+            if !adirs.contains(appdir) {
+                adirs.push(appdir)
+            }
+        }
+    }
 
     let candidates: Vec<str> = []
-    if !desktop.is_empty() {
-        candidates.push("$cfg_home/$desktop-mimeapps.list")
+    for d in cdirs {
+        for pre in prefixes {
+            candidates.push("$d/${pre}mimeapps.list")
+        }
     }
-    candidates.push("$cfg_home/mimeapps.list")
-    candidates.push("/etc/xdg/mimeapps.list")
-    candidates.push("$data_home/applications/mimeapps.list")
-    candidates.push("/usr/local/share/applications/mimeapps.list")
-    candidates.push("/usr/share/applications/mimeapps.list")
-    candidates.push("/usr/share/applications/defaults.list")
-    candidates.push("$data_home/applications/mimeinfo.cache")
-    candidates.push("/usr/share/applications/mimeinfo.cache")
+    for d in adirs {
+        for pre in prefixes {
+            candidates.push("$d/${pre}mimeapps.list")
+        }
+    }
+    for d in adirs {
+        candidates.push("$d/defaults.list")
+        candidates.push("$d/mimeinfo.cache")
+    }
 
     for c in candidates {
         if lookup_in_mimeapps(c, mime) is .Some(app) {
