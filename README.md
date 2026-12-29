@@ -1,6 +1,6 @@
 # blood-debloat
 
-Pure-Blood (`0.0.25`) drop-in replacements for bloated shell scripts, Perl/Python wrappers, and resident daemons audited from my wife's Linux Mint install, plus Fedora KDE Plasma additions (`kinfo`, `xdg-mime`, `xdg-settings`).
+Pure-Blood (`0.0.26`) drop-in replacements for bloated shell scripts, Perl/Python wrappers, and resident daemons audited from my wife's Linux Mint install, plus Fedora KDE Plasma additions (`kinfo`, `xdg-mime`, `xdg-settings`).
 
 > **Note:** The first 12 replacements were audited, built, and tuned for a Linux Mint desktop install (Cinnamon / Ubuntu-based APT), though most tools (`neofetch`, `inxi`, `xdg-open`, `search`, `blood-update-daemon`, `sticky`, `mintbackup`, `mintstick`) work on other Debian/Ubuntu-based Linux desktops as well. The `kinfo`, `xdg-mime`, and `xdg-settings` packages were audited on Fedora 45 KDE Plasma; see [`docs/fedora-kde-audit.md`](docs/fedora-kde-audit.md) for the scan and reject list.
 
