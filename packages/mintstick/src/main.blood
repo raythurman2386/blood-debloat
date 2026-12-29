@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MIT
-//! Pure-Blood drop-in replacement for Linux Mint's `mintstick` (USB Image Writer & Formatter).
-//! Reads `/sys/block/*/removable` directly so only removable USB drives can be targeted,
-//! hard-refusing internal system disks.
+//! Pure-Blood native GUI + CLI replacement for Linux Mint's `mintstick`
+//! (USB Image Writer & USB Stick Formatter).
+//! - Launched from Cinnamon's app menu (`mintstick -m iso` or `mintstick -m format` with no `-o`):
+//!   opens a native Blood `pkg/ui` window showing ONLY removable USB drives (`/sys/block/*/removable == 1`).
+//! - Launched with `--list` or `-o /dev/sdX`: runs in CLI mode.
 namespace mintstick
 
-const VERSION: str = "0.1.0 (blood-debloat)"
+const VERSION: str = "0.2.0 (blood-debloat)"
 
-const USAGE: str = r#"mintstick - lightweight pure-Blood USB Image Writer & Formatter
+const USAGE: str = r#"mintstick - native Blood USB Image Writer & Formatter (replaces Python/GTK mintstick)
 
 Usage:
-  mintstick [--list]                                           List removable USB drives
-  mintstick -m iso -i <image.iso> -o /dev/sdX [--dry-run]      Write an ISO/IMG to a removable USB drive
+  mintstick [-m iso | -m format]                               Launch native desktop GUI
+  mintstick --list                                             List removable USB drives (CLI)
+  mintstick -m iso -i <image.iso> -o /dev/sdX [--dry-run]      Write ISO/IMG via CLI
   mintstick -m format -o /dev/sdX [--fs fat32|ext4|exfat] [--label NAME] [--dry-run]
   mintstick --version | --help
 "#
@@ -22,8 +25,28 @@ struct UsbDrive {
     size_gib: str,
 }
 
+enum GuiMsg {
+    SetMode { mode: str },
+    RefreshDrives,
+    SelectDrive { dev: str },
+    SetIso { path: str },
+    SetFs { fs: str },
+    SetLabel { label: str },
+    Execute,
+}
+
+struct GuiState {
+    mode: str,
+    drives: Vec<UsbDrive>,
+    selected_dev: str,
+    iso_path: str,
+    fs_type: str,
+    label: str,
+    status: str,
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, ui.WindowHost } {
         run_cli(std.os.args())
     }
 }
@@ -64,40 +87,26 @@ priv fn list_removable_drives() -> Vec<UsbDrive> needs { std.sys.Fs } {
         if e.name.starts_with("loop") || e.name.starts_with("ram") || e.name.starts_with("dm-") || e.name.starts_with("sr") {
             continue
         }
-        let rem = read_trim("/sys/block/${e.name}/removable")
-        if rem != "1" {
+        if read_trim("/sys/block/${e.name}/removable") != "1" {
             continue
         }
         let sectors = parse_u64_or(read_trim("/sys/block/${e.name}/size"), 0)
-        if sectors == 0 {
-            continue
-        }
+        if sectors == 0 { continue }
         let vendor = read_trim("/sys/block/${e.name}/device/vendor")
         let model = read_trim("/sys/block/${e.name}/device/model")
         let size_gib = "${fmt_tenth(sectors, 2_097_152)} GiB"
-        out.push(UsbDrive {
-            dev: "/dev/${e.name}",
-            model,
-            vendor,
-            size_gib,
-        })
+        out.push(UsbDrive { dev: "/dev/${e.name}", model, vendor, size_gib })
     }
     out
 }
 
 priv fn dev_basename(dev: str) -> str {
-    if dev.starts_with("/dev/") {
-        dev[5..dev.len()].clone()
-    } else {
-        dev.clone()
-    }
+    if dev.starts_with("/dev/") { dev[5..dev.len()].clone() } else { dev.clone() }
 }
 
 priv fn is_removable_target(dev: str) -> bool needs { std.sys.Fs } {
     let base = dev_basename(dev)
-    if base.is_empty() || base.contains("/") {
-        return false
-    }
+    if base.is_empty() || base.contains("/") { return false }
     read_trim("/sys/block/$base/removable") == "1"
 }
 
@@ -126,13 +135,173 @@ priv fn run_passthrough(argv: Vec<str>) -> u8 needs { std.sys.Process, std.sys.S
     }
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
-    let mode = "list"
+priv fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let root_bg = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(24u8, 26u8, 31u8, 1.0)),
+        pad: ui.Insets.all(16.0),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(34u8, 37u8, 44u8, 1.0)),
+        border: .Some(ui.Color.srgb(54u8, 59u8, 70u8, 1.0)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let title_st = v.style(ui.Style { color: .Some(ui.Color.srgb(242u8, 245u8, 250u8, 1.0)) })
+    let muted_st = v.style(ui.Style { color: .Some(ui.Color.srgb(158u8, 166u8, 179u8, 1.0)) })
+    let active_btn = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(61u8, 143u8, 92u8, 1.0)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+    let idle_btn = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(48u8, 52u8, 64u8, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(62u8, 67u8, 82u8, 1.0)),
+        color: .Some(ui.Color.srgb(230u8, 234u8, 242u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+    let danger_btn = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(168u8, 62u8, 66u8, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(194u8, 72u8, 76u8, 1.0)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(9.0),
+    })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: root_bg }) { mut v =>
+        v.row("mode_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("modes", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                v.button_styled("m_iso", "USB Image Writer", if s.mode == "iso" { active_btn } else { idle_btn }, GuiMsg.SetMode { mode: "iso" })
+                v.button_styled("m_fmt", "USB Stick Formatter", if s.mode == "format" { active_btn } else { idle_btn }, GuiMsg.SetMode { mode: "format" })
+            }
+            v.button_styled("btn_ref", "Refresh USB", idle_btn, GuiMsg.RefreshDrives)
+        }
+
+        v.col("drv_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+            v.text("d_hdr", "Removable USB Drives (internal drives are hidden for safety):", title_st)
+            if s.drives.is_empty() {
+                v.text("d_none", "No removable USB drives detected. Insert a USB stick and click Refresh.", muted_st)
+            } else {
+                for d in s.drives {
+                    let is_sel = d.dev == s.selected_dev
+                    let lbl = "${d.dev} — ${d.size_gib} (${d.vendor} ${d.model})"
+                    v.button_box("drv_${d.dev}", lbl, .Fill, .Hug, if is_sel { active_btn } else { idle_btn }, GuiMsg.SelectDrive { dev: d.dev.clone() })
+                }
+            }
+        }
+
+        if s.mode == "iso" {
+            v.col("iso_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                v.text("i_hdr", "Image File (.iso / .img):", title_st)
+                v.field("iso_f", "/path/to/linuxmint.iso", s.iso_path, ui.FieldSpec {}, |move p| GuiMsg.SetIso { path: move p })
+                v.button_styled("btn_write", "Write Image to USB", danger_btn, GuiMsg.Execute)
+            }
+        } else {
+            v.col("fmt_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                v.text("f_hdr", "Filesystem & Volume Label:", title_st)
+                v.row("fs_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    let fss: Vec<str> = ["fat32", "ext4", "exfat"]
+                    for fs in fss {
+                        v.button_styled("fs_$fs", fs, if s.fs_type == fs { active_btn } else { idle_btn }, GuiMsg.SetFs { fs: fs.clone() })
+                    }
+                }
+                v.field("lbl_f", "Volume label", s.label, ui.FieldSpec {}, |move l| GuiMsg.SetLabel { label: move l })
+                v.button_styled("btn_fmt", "Format USB Drive", danger_btn, GuiMsg.Execute)
+            }
+        }
+
+        if !s.status.is_empty() {
+            v.text("st_lbl", s.status, muted_st)
+        }
+    }
+}
+
+priv fn launch_gui(initial_mode: str, initial_iso: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let drives = list_removable_drives()
+    let sel = if drives.is_empty() { "" } else { drives[0].dev.clone() }
+    let init = GuiState {
+        mode: initial_mode.clone(),
+        drives,
+        selected_dev: sel,
+        iso_path: initial_iso.clone(),
+        fs_type: "fat32",
+        label: "MINTUSB",
+        status: "Select a removable USB drive to continue.",
+    }
+    let title = if initial_mode == "format" { "USB Stick Formatter (Blood)" } else { "USB Image Writer (Blood)" }
+    ui.app.run(
+        title,
+        620.0,
+        460.0,
+        move init,
+        draw_gui,
+        |mut s, move msg, mut _cmds| {
+            match move msg {
+                GuiMsg.SetMode { mode } => { s.mode = mode; s.status = "" }
+                GuiMsg.RefreshDrives => {
+                    s.drives = list_removable_drives()
+                    if s.drives.is_empty() {
+                        s.selected_dev = ""
+                        s.status = "No removable USB drives detected."
+                    } else {
+                        s.selected_dev = s.drives[0].dev.clone()
+                        s.status = "Found ${s.drives.len()} removable drive(s)."
+                    }
+                }
+                GuiMsg.SelectDrive { dev } => { s.selected_dev = dev }
+                GuiMsg.SetIso { path } => { s.iso_path = path }
+                GuiMsg.SetFs { fs } => { s.fs_type = fs }
+                GuiMsg.SetLabel { label } => { s.label = label }
+                GuiMsg.Execute => {
+                    if s.selected_dev.is_empty() || !is_removable_target(s.selected_dev) {
+                        s.status = "Refused: select a valid removable USB drive first."
+                    } else if s.mode == "iso" {
+                        let ok_iso = try { std.sys.Fs.exists(s.iso_path)? } catch { std.sys.IoError { .. } => false }
+                        if !ok_iso {
+                            s.status = "ISO file not found: ${s.iso_path}"
+                        } else {
+                            let cmd = std.sys.command("pkexec")
+                            cmd.args = ["dd", "if=${s.iso_path}", "of=${s.selected_dev}", "bs=4M", "oflag=sync"]
+                            let ok = try {
+                                let out = std.sys.Process.run_status(cmd)?
+                                out.status == std.sys.Exit.Code { code: 0u8 }
+                            } catch { std.sys.IoError { .. } => false }
+                            s.status = if ok { "Image written to ${s.selected_dev}!" } else { "Write cancelled or failed." }
+                        }
+                    } else {
+                        let cmd = std.sys.command("pkexec")
+                        cmd.args = if s.fs_type == "ext4" {
+                            ["mkfs.ext4", "-F", "-L", s.label.clone(), s.selected_dev.clone()]
+                        } else if s.fs_type == "exfat" {
+                            ["mkfs.exfat", "-n", s.label.clone(), s.selected_dev.clone()]
+                        } else {
+                            ["mkfs.vfat", "-F", "32", "-n", s.label.clone(), s.selected_dev.clone()]
+                        }
+                        let ok = try {
+                            let out = std.sys.Process.run_status(cmd)?
+                            out.status == std.sys.Exit.Code { code: 0u8 }
+                        } catch { std.sys.IoError { .. } => false }
+                        s.status = if ok { "Formatted ${s.selected_dev} as ${s.fs_type}!" } else { "Format cancelled or failed." }
+                    }
+                }
+            }
+        },
+    )
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    if args.is_empty() {
+        return launch_gui("iso", "")
+    }
+    let mode = ""
     let iso_path = ""
     let target_dev = ""
     let fs_type = "fat32"
     let label = "MINTUSB"
     let dry_run = false
+    let force_list = false
 
     let i: u64 = 0
     while i < args.len() {
@@ -144,7 +313,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
             write_out("mintstick $VERSION\n")
             return 0
         } else if a == "--list" || a == "-l" {
-            mode = "list"
+            force_list = true
         } else if a == "-m" || a == "--mode" {
             i = i + 1
             if i < args.len() { mode = args[i].clone() }
@@ -166,23 +335,23 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
         i = i + 1
     }
 
-    if mode == "list" {
+    if force_list {
         let drives = list_removable_drives()
         if drives.is_empty() {
             write_out("No removable USB drives detected.\n")
             return 0
         }
         write_out("Removable USB drives:\n")
-        for d in drives {
-            write_out("  ${d.dev}\t${d.size_gib}\t${d.vendor} ${d.model}\n")
-        }
+        for d in drives { write_out("  ${d.dev}\t${d.size_gib}\t${d.vendor} ${d.model}\n") }
         return 0
     }
 
-    if target_dev.is_empty() {
-        std.sys.Stdio.eprintln("mintstick: missing target device (-o /dev/sdX)")
-        return 1
+    // Desktop menu launchers pass `-m iso` or `-m format` with no `-o` -> open native GUI!
+    if target_dev.is_empty() && (mode == "iso" || mode == "format" || mode.is_empty()) {
+        let m = if mode.is_empty() { "iso" } else { mode }
+        return launch_gui(m, iso_path)
     }
+
     if !is_removable_target(target_dev) {
         std.sys.Stdio.eprintln("mintstick: REFUSED '$target_dev' — not a removable USB block device!")
         return 2
@@ -193,21 +362,13 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
             std.sys.Stdio.eprintln("mintstick: missing ISO path (-i file.iso)")
             return 1
         }
-        let exists = try { std.sys.Fs.exists(iso_path)? } catch {
-            std.sys.IoError { .. } => false,
-        }
+        let exists = try { std.sys.Fs.exists(iso_path)? } catch { std.sys.IoError { .. } => false }
         if !exists {
             std.sys.Stdio.eprintln("mintstick: ISO file not found: $iso_path")
             return 1
         }
-        let argv: Vec<str> = [
-            "sudo", "dd", "if=$iso_path", "of=$target_dev",
-            "bs=4M", "status=progress", "oflag=sync",
-        ]
-        if dry_run {
-            write_out("Dry run: ${std.text.join(argv, " ")}\n")
-            return 0
-        }
+        let argv: Vec<str> = ["sudo", "dd", "if=$iso_path", "of=$target_dev", "bs=4M", "status=progress", "oflag=sync"]
+        if dry_run { write_out("Dry run: ${std.text.join(argv, " ")}\n"); return 0 }
         return run_passthrough(argv)
     }
 
@@ -219,13 +380,10 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
         } else if fs_type == "exfat" {
             ["sudo", "mkfs.exfat", "-n", label, target_dev]
         } else {
-            std.sys.Stdio.eprintln("mintstick: unsupported filesystem '$fs_type' (use fat32, ext4, or exfat)")
+            std.sys.Stdio.eprintln("mintstick: unsupported filesystem '$fs_type'")
             return 1
         }
-        if dry_run {
-            write_out("Dry run: ${std.text.join(argv, " ")}\n")
-            return 0
-        }
+        if dry_run { write_out("Dry run: ${std.text.join(argv, " ")}\n"); return 0 }
         return run_passthrough(argv)
     }
 

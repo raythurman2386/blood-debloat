@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: MIT
-//! Pure-Blood ultra-fast Software Manager CLI replacing Linux Mint's `mintinstall`
-//! (4,241 lines of Python/GTK). Reads `/var/lib/dpkg/status` and `/var/lib/apt/lists/*_Packages`
-//! directly in-process for instant package search, info, and category browsing.
+//! Pure-Blood native GUI + CLI Software Manager replacing Linux Mint's `mintinstall`
+//! (4,241 lines of Python/GTK).
+//! - Launched with no args (or `--gui`, e.g. from Cinnamon's "Software Manager" menu item):
+//!   opens a fast native Blood `pkg/ui` desktop window with instant APT cache search & install/remove.
+//! - Launched with CLI subcommands (`search`, `info`, `installed`, `categories`, `install`, `remove`):
+//!   runs in fast headless CLI mode.
 namespace mintinstall
 
-const VERSION: str = "0.1.0 (blood-debloat)"
+const VERSION: str = "0.2.0 (blood-debloat)"
 
-const USAGE: str = r#"mintinstall - fast pure-Blood Software Manager (replaces Python mintinstall)
+const USAGE: str = r#"mintinstall - native Blood Software Manager GUI & CLI (replaces Python/GTK mintinstall)
 
 Usage:
+  mintinstall | mintinstall --gui          Launch Software Manager desktop window
   mintinstall search <query> [--limit N]   Search APT packages directly from cache
   mintinstall info <package>               Show package metadata & install status
   mintinstall installed [--limit N]        List installed packages
@@ -18,8 +22,31 @@ Usage:
   mintinstall --version | --help
 "#
 
+struct PkgEntry {
+    name: str,
+    version: str,
+    desc: str,
+    installed: bool,
+}
+
+enum GuiMsg {
+    QueryChanged { q: str },
+    RunSearch,
+    ShowInstalled,
+    SelectPkg { name: str },
+    InstallSelected,
+    RemoveSelected,
+}
+
+struct GuiState {
+    query: str,
+    results: Vec<PkgEntry>,
+    selected: str,
+    status: str,
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, ui.WindowHost } {
         run_cli(std.os.args())
     }
 }
@@ -36,16 +63,10 @@ priv fn ascii_lower(s: str) -> str {
     let i: u64 = 0
     while i < s.len() {
         let c = s.byte(i)
-        if c >= 65u8 && c <= 90u8 {
-            out.push_byte(c + 32u8)
-        } else {
-            out.push_byte(c)
-        }
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) }
         i = i + 1
     }
-    try { out.to_str()? } catch {
-        std.Malformed { .. } => s.clone(),
-    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
 }
 
 priv fn load_installed() -> Map<str, str> needs { std.sys.Fs } {
@@ -59,12 +80,8 @@ priv fn load_installed() -> Map<str, str> needs { std.sys.Fs } {
     let ok = false
     for line in txt.lines() {
         if line.is_empty() {
-            if ok && !pkg.is_empty() {
-                m.insert(pkg.clone(), ver.clone())
-            }
-            pkg = ""
-            ver = ""
-            ok = false
+            if ok && !pkg.is_empty() { m.insert(pkg.clone(), ver.clone()) }
+            pkg = ""; ver = ""; ok = false
         } else if line.starts_with("Package: ") {
             pkg = line[9..line.len()].trim()
         } else if line.starts_with("Version: ") {
@@ -73,9 +90,7 @@ priv fn load_installed() -> Map<str, str> needs { std.sys.Fs } {
             ok = true
         }
     }
-    if ok && !pkg.is_empty() {
-        m.insert(pkg, ver)
-    }
+    if ok && !pkg.is_empty() { m.insert(pkg, ver) }
     m
 }
 
@@ -92,16 +107,14 @@ priv fn package_list_files() -> Vec<str> needs { std.sys.Fs } {
     files
 }
 
-priv fn cmd_search(query: str, limit: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let q = ascii_lower(query)
+priv fn search_packages(query: str, limit: u64) -> Vec<PkgEntry> needs { std.sys.Fs } {
+    let q = ascii_lower(query.trim())
     let installed = load_installed()
     let seen = Set.new<str>()
-    let color = std.sys.Stdio.is_tty(1)
-    let out = std.bytes.Bytes.with_capacity(4096)
-    let shown: u64 = 0
+    let results: Vec<PkgEntry> = []
 
     for fp in package_list_files() {
-        if shown >= limit { break }
+        if results.len() >= limit { break }
         let txt = try { std.sys.Fs.read_text(fp)? } catch {
             std.sys.IoError { .. } => continue,
             std.Malformed { .. } => continue,
@@ -112,60 +125,190 @@ priv fn cmd_search(query: str, limit: u64) -> u8 needs { std.sys.Fs, std.sys.Std
         for line in txt.lines() {
             if line.is_empty() {
                 if !pkg.is_empty() && !seen.contains(pkg) {
-                    let match_name = ascii_lower(pkg).contains(q)
-                    let match_desc = !match_name && ascii_lower(desc).contains(q)
-                    if match_name || match_desc {
+                    let matched = q.is_empty() || ascii_lower(pkg).contains(q) || ascii_lower(desc).contains(q)
+                    if matched {
                         let _ = seen.insert(pkg.clone())
-                        let tag = if installed.contains(pkg) { " [installed]" } else { "" }
-                        if color {
-                            out.push_str("\x1b[1;32m")
-                            out.push_str(pkg)
-                            out.push_str("\x1b[0m ")
-                            out.push_str(ver)
-                            if !tag.is_empty() {
-                                out.push_str("\x1b[36m")
-                                out.push_str(tag)
-                                out.push_str("\x1b[0m")
-                            }
-                            out.push_str("\n  ")
-                            out.push_str(desc)
-                            out.push_str("\n")
-                        } else {
-                            out.push_str(pkg)
-                            out.push_str(" ")
-                            out.push_str(ver)
-                            out.push_str(tag)
-                            out.push_str(" - ")
-                            out.push_str(desc)
-                            out.push_str("\n")
-                        }
-                        shown = shown + 1
-                        if shown >= limit { break }
+                        results.push(PkgEntry {
+                            name: pkg.clone(),
+                            version: ver.clone(),
+                            desc: desc.clone(),
+                            installed: installed.contains(pkg),
+                        })
+                        if results.len() >= limit { break }
                     }
                 }
-                pkg = ""
-                ver = ""
-                desc = ""
+                pkg = ""; ver = ""; desc = ""
             } else if line.starts_with("Package: ") {
                 pkg = line[9..line.len()].trim()
             } else if line.starts_with("Version: ") {
                 ver = line[9..line.len()].trim()
             } else if line.starts_with("Description: ") || line.starts_with("Description-en: ") {
                 let idx_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound => .None }
-                if idx_opt is .Some(idx) {
-                    desc = line[(idx + 1)..line.len()].trim()
+                if idx_opt is .Some(idx) { desc = line[(idx + 1)..line.len()].trim() }
+            }
+        }
+    }
+    results
+}
+
+priv fn installed_entries(limit: u64) -> Vec<PkgEntry> needs { std.sys.Fs } {
+    let inst = load_installed()
+    let keys: Vec<str> = []
+    for k in inst.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let out: Vec<PkgEntry> = []
+    for k in keys {
+        if out.len() >= limit { break }
+        let ver = match inst.lookup(k) { .Some(v) => v, .None => "" }
+        out.push(PkgEntry { name: k.clone(), version: ver, desc: "Installed APT package", installed: true })
+    }
+    out
+}
+
+priv fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let root_bg = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(24u8, 26u8, 31u8, 1.0)),
+        pad: ui.Insets.all(14.0),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(34u8, 37u8, 44u8, 1.0)),
+        border: .Some(ui.Color.srgb(54u8, 59u8, 70u8, 1.0)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let sel_card = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(34u8, 56u8, 44u8, 1.0)),
+        border: .Some(ui.Color.srgb(74u8, 163u8, 107u8, 1.0)),
+        border_w: 1.5,
+        radius: 8.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let title_st = v.style(ui.Style { color: .Some(ui.Color.srgb(242u8, 245u8, 250u8, 1.0)) })
+    let muted_st = v.style(ui.Style { color: .Some(ui.Color.srgb(158u8, 166u8, 179u8, 1.0)) })
+    let primary_btn = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(61u8, 143u8, 92u8, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(74u8, 163u8, 107u8, 1.0)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+    let danger_btn = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(168u8, 62u8, 66u8, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(194u8, 72u8, 76u8, 1.0)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+    let sec_btn = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(48u8, 52u8, 64u8, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(62u8, 67u8, 82u8, 1.0)),
+        color: .Some(ui.Color.srgb(230u8, 234u8, 242u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root_bg }) { mut v =>
+        v.row("search_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.field("q_field", "Search APT packages (e.g. btop, vlc, gimp)...", s.query, ui.FieldSpec {}, |move q| GuiMsg.QueryChanged { q: move q })
+            v.button_styled("btn_go", "Search", primary_btn, GuiMsg.RunSearch)
+            v.button_styled("btn_inst_list", "Installed", sec_btn, GuiMsg.ShowInstalled)
+        }
+
+        v.scroll("pkg_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            for p in s.results {
+                let is_sel = p.name == s.selected
+                let tag = if p.installed { " [installed]" } else { "" }
+                let label = "${p.name} (${p.version})$tag — ${p.desc}"
+                v.button_box("pkg_${p.name}", label, .Fill, .Hug, if is_sel { sel_card } else { card_st }, GuiMsg.SelectPkg { name: p.name.clone() })
+            }
+        }
+
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("st_lbl", s.status, muted_st)
+            if !s.selected.is_empty() {
+                v.row("act_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.text("sel_lbl", s.selected, title_st)
+                    v.button_styled("btn_install", "Install", primary_btn, GuiMsg.InstallSelected)
+                    v.button_styled("btn_remove", "Remove", danger_btn, GuiMsg.RemoveSelected)
                 }
             }
         }
     }
+}
 
-    if shown == 0 {
+priv fn launch_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let init_res = installed_entries(40)
+    let init = GuiState {
+        query: "",
+        results: init_res,
+        selected: "",
+        status: "Showing installed packages. Type a query and click Search.",
+    }
+    ui.app.run(
+        "Software Manager (Blood)",
+        820.0,
+        560.0,
+        move init,
+        draw_gui,
+        |mut s, move msg, mut _cmds| {
+            match move msg {
+                GuiMsg.QueryChanged { q } => s.query = q,
+                GuiMsg.RunSearch => {
+                    s.results = search_packages(s.query, 40)
+                    s.selected = ""
+                    s.status = "Found ${s.results.len()} matching package(s)."
+                }
+                GuiMsg.ShowInstalled => {
+                    s.results = installed_entries(50)
+                    s.selected = ""
+                    s.status = "Showing first ${s.results.len()} installed packages."
+                }
+                GuiMsg.SelectPkg { name } => s.selected = name,
+                GuiMsg.InstallSelected => {
+                    if !s.selected.is_empty() {
+                        let cmd = std.sys.command("pkexec")
+                        cmd.args = ["apt-get", "install", "-y", s.selected.clone()]
+                        let ok = try {
+                            let out = std.sys.Process.run_status(cmd)?
+                            out.status == std.sys.Exit.Code { code: 0u8 }
+                        } catch { std.sys.IoError { .. } => false }
+                        s.status = if ok { "Installed ${s.selected}!" } else { "Install cancelled or failed." }
+                    }
+                }
+                GuiMsg.RemoveSelected => {
+                    if !s.selected.is_empty() {
+                        let cmd = std.sys.command("pkexec")
+                        cmd.args = ["apt-get", "remove", "-y", s.selected.clone()]
+                        let ok = try {
+                            let out = std.sys.Process.run_status(cmd)?
+                            out.status == std.sys.Exit.Code { code: 0u8 }
+                        } catch { std.sys.IoError { .. } => false }
+                        s.status = if ok { "Removed ${s.selected}!" } else { "Remove cancelled or failed." }
+                    }
+                }
+            }
+        },
+    )
+}
+
+priv fn cmd_search(query: str, limit: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let results = search_packages(query, limit)
+    if results.is_empty() {
         write_out("No packages matching '$query'.\n")
         return 1
     }
-    try { std.sys.Stdio.write_out(out.view_of())? } catch {
-        std.sys.IoError { .. } => {}
+    let color = std.sys.Stdio.is_tty(1)
+    let out = std.bytes.Bytes.with_capacity(4096)
+    for p in results {
+        let tag = if p.installed { " [installed]" } else { "" }
+        if color {
+            out.push_str("\x1b[1;32m${p.name}\x1b[0m ${p.version}\x1b[36m$tag\x1b[0m\n  ${p.desc}\n")
+        } else {
+            out.push_str("${p.name} ${p.version}$tag - ${p.desc}\n")
+        }
     }
+    try { std.sys.Stdio.write_out(out.view_of())? } catch { std.sys.IoError { .. } => {} }
     0
 }
 
@@ -183,19 +326,12 @@ priv fn cmd_categories() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             if line.is_empty() {
                 if !pkg.is_empty() && !sec.is_empty() && !seen.contains(pkg) {
                     let _ = seen.insert(pkg.clone())
-                    let prev = match counts.lookup(sec) {
-                        .Some(n) => n,
-                        .None => 0u64,
-                    }
+                    let prev = match counts.lookup(sec) { .Some(n) => n, .None => 0u64 }
                     counts.insert(sec.clone(), prev + 1)
                 }
-                pkg = ""
-                sec = ""
-            } else if line.starts_with("Package: ") {
-                pkg = line[9..line.len()].trim()
-            } else if line.starts_with("Section: ") {
-                sec = line[9..line.len()].trim()
-            }
+                pkg = ""; sec = ""
+            } else if line.starts_with("Package: ") { pkg = line[9..line.len()].trim() }
+            else if line.starts_with("Section: ") { sec = line[9..line.len()].trim() }
         }
     }
     let rows: Vec<str> = []
@@ -205,31 +341,17 @@ priv fn cmd_categories() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     rows.sort()
     write_out("Available APT categories (${seen.len()} unique packages):\n")
-    for r in rows {
-        write_out("  $r\n")
-    }
+    for r in rows { write_out("  $r\n") }
     0
 }
 
 priv fn cmd_installed(limit: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let installed = load_installed()
-    let rows: Vec<str> = []
-    for k in installed.keys_view() {
-        let v = match installed.lookup(k) { .Some(s) => s, .None => "" }
-        rows.push("$k\t$v")
-    }
-    rows.sort()
-    let n: u64 = 0
+    let entries = installed_entries(limit)
     let out = std.bytes.Bytes.with_capacity(4096)
-    for r in rows {
-        if n >= limit { break }
-        out.push_str(r)
-        out.push_str("\n")
-        n = n + 1
+    for e in entries {
+        out.push_str("${e.name}\t${e.version}\n")
     }
-    try { std.sys.Stdio.write_out(out.view_of())? } catch {
-        std.sys.IoError { .. } => {}
-    }
+    try { std.sys.Stdio.write_out(out.view_of())? } catch { std.sys.IoError { .. } => {} }
     0
 }
 
@@ -245,12 +367,8 @@ priv fn run_passthrough(argv: Vec<str>) -> u8 needs { std.sys.Process, std.sys.S
         reset_sigpipe: true,
         detached: false,
     }
-    let child = try { std.sys.spawn_io(cmd, sopts)? } catch {
-        std.sys.IoError { .. } => return 127,
-    }
-    let st = try { std.sys.IoChild.wait(move child)? } catch {
-        std.sys.IoError { .. } => return 1,
-    }
+    let child = try { std.sys.spawn_io(cmd, sopts)? } catch { std.sys.IoError { .. } => return 127 }
+    let st = try { std.sys.IoChild.wait(move child)? } catch { std.sys.IoError { .. } => return 1 }
     match st {
         std.sys.Exit.Code { code } => code,
         std.sys.Exit.Signal { number } => 128u8 + number,
@@ -258,20 +376,13 @@ priv fn run_passthrough(argv: Vec<str>) -> u8 needs { std.sys.Process, std.sys.S
     }
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
-    if args.is_empty() {
-        write_out(USAGE)
-        return 0
+priv fn run_cli(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    if args.is_empty() || args[0] == "--gui" {
+        return launch_gui()
     }
     let cmd = args[0]
-    if cmd == "--help" || cmd == "-h" {
-        write_out(USAGE)
-        return 0
-    }
-    if cmd == "--version" || cmd == "-v" {
-        write_out("mintinstall $VERSION\n")
-        return 0
-    }
+    if cmd == "--help" || cmd == "-h" { write_out(USAGE); return 0 }
+    if cmd == "--version" || cmd == "-v" { write_out("mintinstall $VERSION\n"); return 0 }
 
     let limit: u64 = 25
     let rest: Vec<str> = []
@@ -279,10 +390,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     while i < args.len() {
         if args[i] == "--limit" && i + 1 < args.len() {
             i = i + 1
-            limit = try { std.num.parse_u64(args[i])? } catch {
-                std.Malformed { .. } => 25,
-                std.Overflow => 25,
-            }
+            limit = try { std.num.parse_u64(args[i])? } catch { std.Malformed { .. } => 25, std.Overflow => 25 }
         } else {
             rest.push(args[i].clone())
         }
@@ -290,36 +398,24 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     }
 
     if cmd == "search" {
-        if rest.is_empty() {
-            std.sys.Stdio.eprintln("mintinstall: search requires a query")
-            return 1
-        }
+        if rest.is_empty() { std.sys.Stdio.eprintln("mintinstall: search requires a query"); return 1 }
         return cmd_search(rest[0], limit)
     }
     if cmd == "info" {
-        if rest.is_empty() {
-            std.sys.Stdio.eprintln("mintinstall: info requires a package name")
-            return 1
-        }
+        if rest.is_empty() { std.sys.Stdio.eprintln("mintinstall: info requires a package name"); return 1 }
         return run_passthrough(["apt", "show", rest[0].clone()])
     }
     if cmd == "installed" {
         let lim = if limit == 25 { 100000u64 } else { limit }
         return cmd_installed(lim)
     }
-    if cmd == "categories" {
-        return cmd_categories()
-    }
+    if cmd == "categories" { return cmd_categories() }
     if cmd == "install" || cmd == "remove" {
-        if rest.is_empty() {
-            std.sys.Stdio.eprintln("mintinstall: $cmd requires at least one package")
-            return 1
-        }
+        if rest.is_empty() { std.sys.Stdio.eprintln("mintinstall: $cmd requires at least one package"); return 1 }
         let argv: Vec<str> = ["apt", cmd.clone()]
         for r in rest { argv.push(r.clone()) }
         return run_passthrough(argv)
     }
-
     write_out(USAGE)
     1
 }

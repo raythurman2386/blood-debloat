@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MIT
-//! Pure-Blood lightweight replacement for Linux Mint's `sticky` (Python/GTK Sticky Notes).
-//! Stores notes cleanly in `~/.config/sticky/blood-notes.json` with sub-millisecond
-//! CLI operations and zero resident memory usage.
+//! Pure-Blood native GUI + CLI replacement for Linux Mint's `sticky` (Notes).
+//! - Launched with no args (or `--gui`, e.g. from Cinnamon's "Notes" menu item):
+//!   opens a native desktop window powered by Blood's `pkg/ui` (zero Python/GTK).
+//! - Launched with CLI subcommands (`list`, `add`, `show`, `edit`, `pin`, `rm`, `search`):
+//!   runs in sub-millisecond headless CLI mode.
 namespace sticky
 
-const VERSION: str = "0.1.0 (blood-debloat)"
+const VERSION: str = "0.2.0 (blood-debloat)"
 
-const USAGE: str = r#"sticky - lightweight pure-Blood Sticky Notes (replaces Python/GTK sticky)
+const USAGE: str = r#"sticky - native Blood Notes GUI & CLI (replaces Python/GTK sticky)
 
 Usage:
-  sticky [list]                          List all sticky notes
-  sticky add <text> [--group G] [--pin]  Create a new sticky note
+  sticky | sticky --gui                  Launch native Notes desktop window
+  sticky list                            List all notes in terminal
+  sticky add <text> [--group G] [--pin]  Create a new note
   sticky show <id>                       Show a single note
   sticky edit <id> <new text>            Update a note's text
   sticky pin <id> | unpin <id>           Pin or unpin a note
@@ -25,6 +28,7 @@ struct Note {
     group: str,
     text: str,
     pinned: bool,
+    color: str = "yellow",
     created_at: u64,
 }
 
@@ -34,9 +38,29 @@ struct NoteStore {
     notes: Vec<Note>,
 }
 
+enum GuiMsg {
+    Select { id: u64 },
+    NewNote,
+    DeleteSelected,
+    TogglePin,
+    SetColor { color: str },
+    EditText { text: str },
+    EditGroup { group: str },
+    SearchChanged { query: str },
+}
+
+struct GuiState {
+    dir: str,
+    path: str,
+    store: NoteStore,
+    selected_id: u64,
+    search: str,
+    status_msg: str,
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        run_cli(std.os.args())
+    provide { std.sys.Host, ui.WindowHost } {
+        run_entry(std.os.args())
     }
 }
 
@@ -101,6 +125,330 @@ priv fn ascii_lower(s: str) -> str {
     }
 }
 
+priv fn note_accent(color: str) -> ui.Color {
+    if color == "green" { return ui.Color.srgb(82u8, 184u8, 115u8, 1.0) }
+    if color == "blue" { return ui.Color.srgb(76u8, 143u8, 224u8, 1.0) }
+    if color == "pink" { return ui.Color.srgb(214u8, 97u8, 143u8, 1.0) }
+    if color == "purple" { return ui.Color.srgb(158u8, 107u8, 217u8, 1.0) }
+    ui.Color.srgb(219u8, 184u8, 61u8, 1.0) // yellow
+}
+
+priv fn note_tint(color: str) -> ui.Color {
+    if color == "green" { return ui.Color.srgb(28u8, 51u8, 36u8, 1.0) }
+    if color == "blue" { return ui.Color.srgb(28u8, 41u8, 61u8, 1.0) }
+    if color == "pink" { return ui.Color.srgb(61u8, 31u8, 43u8, 1.0) }
+    if color == "purple" { return ui.Color.srgb(46u8, 33u8, 61u8, 1.0) }
+    ui.Color.srgb(59u8, 51u8, 26u8, 1.0) // yellow
+}
+
+priv fn note_preview(text: str) -> str {
+    let t = text.trim()
+    if t.is_empty() { return "(empty note)" }
+    let lines = t.lines()
+    let first = if lines.is_empty() { t } else { lines[0].trim() }
+    if first.len() > 36 {
+        let cut = first.floor_char_boundary(36)
+        "${first[0..cut]}..."
+    } else {
+        first
+    }
+}
+
+priv fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let root_bg = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(26u8, 28u8, 33u8, 1.0)),
+        pad: ui.Insets.all(12.0),
+    })
+    let sidebar_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(36u8, 38u8, 46u8, 1.0)),
+        radius: 10.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(242u8, 245u8, 250u8, 1.0)),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(158u8, 166u8, 179u8, 1.0)),
+    })
+    let primary_btn = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(61u8, 143u8, 92u8, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(74u8, 163u8, 107u8, 1.0)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+    let danger_btn = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(153u8, 56u8, 61u8, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(184u8, 66u8, 71u8, 1.0)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+
+    v.row("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: root_bg }) { mut v =>
+        // Left sidebar: note list
+        v.col("sidebar", ui.Box { w: .Fixed { pt: 250.0 }, h: .Fill, gap: 8.0, style: sidebar_st }) { mut v =>
+            v.row("sb_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("app_title", "Notes (${s.store.notes.len()})", title_st)
+                v.button_styled("new_btn", "+ New", primary_btn, GuiMsg.NewNote)
+            }
+            v.field("search_box", "Search notes...", s.search, ui.FieldSpec {}, |move txt| GuiMsg.SearchChanged { query: move txt })
+
+            let q = ascii_lower(s.search)
+            v.scroll("notes_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                for n in s.store.notes {
+                    let matches = q.is_empty() || ascii_lower(n.text).contains(q) || ascii_lower(n.group).contains(q)
+                    if !matches { continue }
+                    let is_sel = n.id == s.selected_id
+                    let card_bg = if is_sel { note_tint(n.color) } else { ui.Color.srgb(46u8, 48u8, 59u8, 1.0) }
+                    let card_st = v.style(ui.Style {
+                        bg: .Some(card_bg),
+                        hover_bg: .Some(note_tint(n.color)),
+                        border: .Some(if is_sel { note_accent(n.color) } else { ui.Color.srgb(61u8, 66u8, 77u8, 1.0) }),
+                        border_w: if is_sel { 2.0 } else { 1.0 },
+                        radius: 8.0,
+                        pad: ui.Insets.all(8.0),
+                    })
+                    let pin_prefix = if n.pinned { "[PIN] " } else { "" }
+                    let label = "$pin_prefix[${n.group}] ${note_preview(n.text)}"
+                    v.button_box("note_${n.id}", label, .Fill, .Hug, card_st, GuiMsg.Select { id: n.id })
+                }
+            }
+            if !s.status_msg.is_empty() {
+                v.text("status_lbl", s.status_msg, muted_st)
+            }
+        }
+
+        // Right pane: active note editor
+        let active_opt: Option<Note> = .None
+        for n in s.store.notes {
+            if n.id == s.selected_id {
+                active_opt = .Some(Note {
+                    id: n.id,
+                    group: n.group.clone(),
+                    text: n.text.clone(),
+                    pinned: n.pinned,
+                    color: n.color.clone(),
+                    created_at: n.created_at,
+                })
+                break
+            }
+        }
+
+        match active_opt {
+            .Some(note) => {
+                let editor_st = v.style(ui.Style {
+                    bg: .Some(note_tint(note.color)),
+                    border: .Some(note_accent(note.color)),
+                    border_w: 1.5,
+                    radius: 10.0,
+                    pad: ui.Insets.all(14.0),
+                })
+                v.col("editor_pane", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: editor_st }) { mut v =>
+                    v.row("ed_toolbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("note_id_lbl", "Note #${note.id}", title_st)
+                        let pin_lbl = if note.pinned { "Unpin" } else { "Pin" }
+                        v.button("pin_btn", pin_lbl, GuiMsg.TogglePin)
+                        v.button_styled("del_btn", "Delete", danger_btn, GuiMsg.DeleteSelected)
+                    }
+                    v.row("color_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        v.text("color_lbl", "Color:", muted_st)
+                        let colors: Vec<str> = ["yellow", "green", "blue", "pink", "purple"]
+                        for c in colors {
+                            let cst = v.style(ui.Style {
+                                bg: .Some(note_accent(c)),
+                                color: .Some(ui.Color.srgb(20u8, 23u8, 26u8, 1.0)),
+                                radius: 6.0,
+                                pad: ui.Insets.all(5.0),
+                            })
+                            v.button_styled("col_$c", c, cst, GuiMsg.SetColor { color: c.clone() })
+                        }
+                    }
+                    v.row("grp_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("grp_lbl", "Group:", muted_st)
+                        v.field("grp_field", "Group name", note.group, ui.FieldSpec {}, |move g| GuiMsg.EditGroup { group: move g })
+                    }
+                    v.text("body_lbl", "Note content:", muted_st)
+                    v.field(
+                        "body_field_${note.id}",
+                        "Write your note here...",
+                        note.text,
+                        ui.FieldSpec { w: .Fill, h: .Fill },
+                        |move t| GuiMsg.EditText { text: move t },
+                    )
+                }
+            }
+            .None => {
+                let empty_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(36u8, 38u8, 46u8, 1.0)),
+                    radius: 10.0,
+                    pad: ui.Insets.all(20.0),
+                })
+                v.col("empty_pane", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, justify: .Center, style: empty_st }) { mut v =>
+                    v.text("empty_title", "No note selected", title_st)
+                    v.text("empty_sub", "Click '+ New' to create a sticky note.", muted_st)
+                    v.button_styled("empty_new", "+ New Note", primary_btn, GuiMsg.NewNote)
+                }
+            }
+        }
+    }
+}
+
+priv fn persist_gui(mut s: GuiState) needs { std.sys.Fs } {
+    if save_store(s.dir, s.path, s.store) {
+        s.status_msg = "Saved"
+    } else {
+        s.status_msg = "Save failed"
+    }
+}
+
+priv fn handle_gui_msg(mut s: GuiState, move msg: GuiMsg) needs { std.sys.Fs, std.sys.Clock } {
+    match move msg {
+        GuiMsg.Select { id } => {
+            s.selected_id = id
+            s.status_msg = ""
+        }
+        GuiMsg.SearchChanged { query } => {
+            s.search = query
+        }
+        GuiMsg.NewNote => {
+            let id = s.store.next_id
+            s.store.next_id = id + 1
+            let now: u64 = (std.time.wall_ns() / 1_000_000_000).to_u64()
+            s.store.notes.push(Note {
+                id,
+                group: "Default",
+                text: "",
+                pinned: false,
+                color: "yellow",
+                created_at: now,
+            })
+            s.selected_id = id
+            persist_gui(mut s)
+        }
+        GuiMsg.DeleteSelected => {
+            let kept: Vec<Note> = []
+            for n in s.store.notes {
+                if n.id != s.selected_id {
+                    kept.push(Note {
+                        id: n.id,
+                        group: n.group.clone(),
+                        text: n.text.clone(),
+                        pinned: n.pinned,
+                        color: n.color.clone(),
+                        created_at: n.created_at,
+                    })
+                }
+            }
+            s.store.notes = kept
+            s.selected_id = if s.store.notes.is_empty() { 0 } else { s.store.notes[0].id }
+            persist_gui(mut s)
+        }
+        GuiMsg.TogglePin => {
+            let updated: Vec<Note> = []
+            for n in s.store.notes {
+                let p = if n.id == s.selected_id { !n.pinned } else { n.pinned }
+                updated.push(Note {
+                    id: n.id,
+                    group: n.group.clone(),
+                    text: n.text.clone(),
+                    pinned: p,
+                    color: n.color.clone(),
+                    created_at: n.created_at,
+                })
+            }
+            s.store.notes = updated
+            persist_gui(mut s)
+        }
+        GuiMsg.SetColor { color } => {
+            let updated: Vec<Note> = []
+            for n in s.store.notes {
+                let c = if n.id == s.selected_id { color.clone() } else { n.color.clone() }
+                updated.push(Note {
+                    id: n.id,
+                    group: n.group.clone(),
+                    text: n.text.clone(),
+                    pinned: n.pinned,
+                    color: c,
+                    created_at: n.created_at,
+                })
+            }
+            s.store.notes = updated
+            persist_gui(mut s)
+        }
+        GuiMsg.EditText { text } => {
+            let updated: Vec<Note> = []
+            for n in s.store.notes {
+                let t = if n.id == s.selected_id { text.clone() } else { n.text.clone() }
+                updated.push(Note {
+                    id: n.id,
+                    group: n.group.clone(),
+                    text: t,
+                    pinned: n.pinned,
+                    color: n.color.clone(),
+                    created_at: n.created_at,
+                })
+            }
+            s.store.notes = updated
+            persist_gui(mut s)
+        }
+        GuiMsg.EditGroup { group } => {
+            let updated: Vec<Note> = []
+            for n in s.store.notes {
+                let g = if n.id == s.selected_id { group.clone() } else { n.group.clone() }
+                updated.push(Note {
+                    id: n.id,
+                    group: g,
+                    text: n.text.clone(),
+                    pinned: n.pinned,
+                    color: n.color.clone(),
+                    created_at: n.created_at,
+                })
+            }
+            s.store.notes = updated
+            persist_gui(mut s)
+        }
+    }
+}
+
+priv fn launch_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let dir = store_dir()
+    let path = "$dir/blood-notes.json"
+    let store = load_store(path)
+    if store.notes.is_empty() {
+        let now: u64 = (std.time.wall_ns() / 1_000_000_000).to_u64()
+        store.notes.push(Note {
+            id: 1,
+            group: "Default",
+            text: "Welcome to Blood Notes!",
+            pinned: false,
+            color: "yellow",
+            created_at: now,
+        })
+        store.next_id = 2
+        let _ = save_store(dir, path, store)
+    }
+    let first_id = if store.notes.is_empty() { 0 } else { store.notes[0].id }
+    let init = GuiState {
+        dir,
+        path,
+        store,
+        selected_id: first_id,
+        search: "",
+        status_msg: "",
+    }
+    ui.app.run(
+        "Notes — Sticky (Blood)",
+        760.0,
+        520.0,
+        move init,
+        draw_gui,
+        |mut s, move msg, mut _cmds| {
+            handle_gui_msg(mut s, move msg)
+        },
+    )
+}
+
 priv fn print_note(n: Note, color: bool) needs { std.sys.Stdio } {
     let pin_tag = if n.pinned { " [PIN]" } else { "" }
     if color {
@@ -110,8 +458,11 @@ priv fn print_note(n: Note, color: bool) needs { std.sys.Stdio } {
     }
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
-    let cmd = if args.is_empty() { "list" } else { args[0].clone() }
+priv fn run_entry(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    if args.is_empty() || args[0] == "--gui" {
+        return launch_gui()
+    }
+    let cmd = args[0].clone()
     if cmd == "--help" || cmd == "-h" {
         write_out(USAGE)
         return 0
@@ -128,16 +479,11 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
 
     if cmd == "list" {
         if store.notes.is_empty() {
-            write_out("No sticky notes yet. Add one with: sticky add \"Remember milk\"\n")
+            write_out("No sticky notes yet. Run 'sticky' for GUI or 'sticky add \"...\"'.\n")
             return 0
         }
-        // Print pinned notes first
-        for n in store.notes {
-            if n.pinned { print_note(n, color) }
-        }
-        for n in store.notes {
-            if !n.pinned { print_note(n, color) }
-        }
+        for n in store.notes { if n.pinned { print_note(n, color) } }
+        for n in store.notes { if !n.pinned { print_note(n, color) } }
         return 0
     }
 
@@ -165,7 +511,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
         let id = store.next_id
         store.next_id = id + 1
         let now: u64 = (std.time.wall_ns() / 1_000_000_000).to_u64()
-        store.notes.push(Note { id, group, text, pinned, created_at: now })
+        store.notes.push(Note { id, group, text, pinned, color: "yellow", created_at: now })
         if !save_store(dir, path, store) {
             std.sys.Stdio.eprintln("sticky: failed to save notes to $path")
             return 1
@@ -222,15 +568,15 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
                 if cmd == "rm" {
                     // drop
                 } else if cmd == "pin" {
-                    new_notes.push(Note { id: n.id, group: n.group.clone(), text: n.text.clone(), pinned: true, created_at: n.created_at })
+                    new_notes.push(Note { id: n.id, group: n.group.clone(), text: n.text.clone(), pinned: true, color: n.color.clone(), created_at: n.created_at })
                 } else if cmd == "unpin" {
-                    new_notes.push(Note { id: n.id, group: n.group.clone(), text: n.text.clone(), pinned: false, created_at: n.created_at })
+                    new_notes.push(Note { id: n.id, group: n.group.clone(), text: n.text.clone(), pinned: false, color: n.color.clone(), created_at: n.created_at })
                 } else if cmd == "edit" {
                     let new_txt = std.text.join(args.slice(2, args.len()), " ")
-                    new_notes.push(Note { id: n.id, group: n.group.clone(), text: new_txt, pinned: n.pinned, created_at: n.created_at })
+                    new_notes.push(Note { id: n.id, group: n.group.clone(), text: new_txt, pinned: n.pinned, color: n.color.clone(), created_at: n.created_at })
                 }
             } else {
-                new_notes.push(Note { id: n.id, group: n.group.clone(), text: n.text.clone(), pinned: n.pinned, created_at: n.created_at })
+                new_notes.push(Note { id: n.id, group: n.group.clone(), text: n.text.clone(), pinned: n.pinned, color: n.color.clone(), created_at: n.created_at })
             }
         }
         if !found {
@@ -253,12 +599,13 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
 test "NoteStore JSON round-trip preserves notes" {
     let s = NoteStore {
         next_id: 2,
-        notes: [Note { id: 1, group: "Home", text: "Buy coffee", pinned: true, created_at: 100 }],
+        notes: [Note { id: 1, group: "Home", text: "Buy coffee", pinned: true, color: "green", created_at: 100 }],
     }
     let encoded = std.json.encode<NoteStore>(s)
     let decoded = std.json.decode<NoteStore>(encoded)?
     assert decoded.next_id == 2
     assert decoded.notes.len() == 1
     assert decoded.notes[0].text == "Buy coffee"
+    assert decoded.notes[0].color == "green"
     assert decoded.notes[0].pinned
 }

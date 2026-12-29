@@ -1,23 +1,41 @@
 // SPDX-License-Identifier: MIT
-//! Pure-Blood drop-in replacement for Linux Mint's `mintreport` / `mintreport-tray`
-//! (2,994 lines of Python/GTK). Scans `/var/crash`, checks failed systemd units,
-//! reports system info via Blood `inxi`, and runs as a 0 MB-idle systemd user timer.
+//! Pure-Blood native GUI + CLI replacement for Linux Mint's `mintreport` / `mintreport-tray`.
+//! - Launched with no args (or `--gui`, e.g. from Cinnamon's "System Reports" menu item):
+//!   opens a native Blood `pkg/ui` window with System Reports & System Information tabs.
+//! - Launched with `--check`, `--crashes`, `--system-info`, or `--json`:
+//!   runs headlessly (used by `blood-mintreport.timer` at 0 MB RSS idle).
 namespace mintreport
 
-const VERSION: str = "0.1.0 (blood-debloat)"
+const VERSION: str = "0.2.0 (blood-debloat)"
 
-const USAGE: str = r#"mintreport - lightweight pure-Blood System Reports tool (replaces Python mintreport)
+const USAGE: str = r#"mintreport - native Blood System Reports GUI & CLI (replaces Python/GTK mintreport)
 
 Usage:
-  mintreport [--check] [--no-notify]   Scan crash dumps & failed services (default)
+  mintreport | mintreport --gui        Launch System Reports desktop window
+  mintreport --check [--no-notify]     Scan crash dumps & failed services headlessly
   mintreport --crashes                 List crash reports in /var/crash
   mintreport --system-info             Print full system info (via inxi -Fxxrzc0)
   mintreport --json                    Print health & crash summary as JSON
   mintreport --version | --help
 "#
 
+enum GuiMsg {
+    TabReports,
+    TabSysInfo,
+    Refresh,
+    SaveReport,
+}
+
+struct GuiState {
+    tab: u8,
+    crashes: Vec<str>,
+    failed: Vec<str>,
+    sysinfo_lines: Vec<str>,
+    status: str,
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, ui.WindowHost } {
         run_cli(std.os.args())
     }
 }
@@ -64,6 +82,17 @@ priv fn list_failed_units() -> Vec<str> needs { std.sys.Process } {
     out
 }
 
+priv fn fetch_sysinfo_lines() -> Vec<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("inxi")
+    cmd.args = ["-Fxxrzc0"]
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    let res = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return ["(failed to run inxi)"],
+    }
+    res.stdout.lines()
+}
+
 priv fn notify_issues(crashes: Vec<str>, failed: Vec<str>) needs { std.sys.Process } {
     let total = crashes.len() + failed.len()
     if total == 0 { return }
@@ -84,13 +113,145 @@ priv fn notify_issues(crashes: Vec<str>, failed: Vec<str>) needs { std.sys.Proce
 
 priv fn json_string_array(items: Vec<str>) -> str {
     let q: Vec<str> = []
-    for it in items {
-        q.push("\"$it\"")
-    }
+    for it in items { q.push("\"$it\"") }
     "[${std.text.join(q, ",")}]"
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let root_bg = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(24u8, 26u8, 31u8, 1.0)),
+        pad: ui.Insets.all(14.0),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(34u8, 37u8, 44u8, 1.0)),
+        border: .Some(ui.Color.srgb(54u8, 59u8, 70u8, 1.0)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let title_st = v.style(ui.Style { color: .Some(ui.Color.srgb(240u8, 244u8, 248u8, 1.0)) })
+    let muted_st = v.style(ui.Style { color: .Some(ui.Color.srgb(155u8, 163u8, 176u8, 1.0)) })
+    let ok_st = v.style(ui.Style { color: .Some(ui.Color.srgb(92u8, 204u8, 132u8, 1.0)) })
+    let warn_st = v.style(ui.Style { color: .Some(ui.Color.srgb(235u8, 175u8, 70u8, 1.0)) })
+    let tab_active = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(61u8, 143u8, 92u8, 1.0)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+    let tab_idle = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(44u8, 48u8, 58u8, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(56u8, 60u8, 72u8, 1.0)),
+        color: .Some(ui.Color.srgb(220u8, 224u8, 232u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: root_bg }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("tabs", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                v.button_styled("t_rep", "System Reports", if s.tab == 0u8 { tab_active } else { tab_idle }, GuiMsg.TabReports)
+                v.button_styled("t_sys", "System Information", if s.tab == 1u8 { tab_active } else { tab_idle }, GuiMsg.TabSysInfo)
+            }
+            v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                v.button_styled("btn_ref", "Refresh", tab_idle, GuiMsg.Refresh)
+                v.button_styled("btn_save", "Save Report", tab_active, GuiMsg.SaveReport)
+            }
+        }
+
+        if s.tab == 0u8 {
+            v.scroll("rep_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                v.col("crash_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                    v.text("c_hdr", "Crash Reports (/var/crash): ${s.crashes.len()}", title_st)
+                    if s.crashes.is_empty() {
+                        v.text("c_ok", "No crash reports found.", ok_st)
+                    } else {
+                        let ci: u64 = 0
+                        while ci < s.crashes.len() {
+                            v.text("cr_$ci", "  - ${s.crashes[ci]}", warn_st)
+                            ci = ci + 1
+                        }
+                    }
+                }
+                v.col("unit_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                    v.text("u_hdr", "Failed Systemd Units: ${s.failed.len()}", title_st)
+                    if s.failed.is_empty() {
+                        v.text("u_ok", "All systemd units are healthy.", ok_st)
+                    } else {
+                        let ui_idx: u64 = 0
+                        while ui_idx < s.failed.len() {
+                            v.text("fu_$ui_idx", "  - ${s.failed[ui_idx]}", warn_st)
+                            ui_idx = ui_idx + 1
+                        }
+                    }
+                }
+            }
+        } else {
+            v.col("sys_card", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: card_st }) { mut v =>
+                v.text("s_hdr", "Hardware & System Information (Blood inxi)", title_st)
+                v.scroll("sys_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+                    let li: u64 = 0
+                    while li < s.sysinfo_lines.len() {
+                        v.text("sl_$li", s.sysinfo_lines[li], muted_st)
+                        li = li + 1
+                    }
+                }
+            }
+        }
+
+        if !s.status.is_empty() {
+            v.text("st_bar", s.status, ok_st)
+        }
+    }
+}
+
+priv fn launch_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let init = GuiState {
+        tab: 0u8,
+        crashes: list_crashes(),
+        failed: list_failed_units(),
+        sysinfo_lines: fetch_sysinfo_lines(),
+        status: "",
+    }
+    let home = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => "/tmp",
+    }
+    ui.app.run(
+        "System Reports (Blood)",
+        760.0,
+        520.0,
+        move init,
+        draw_gui,
+        |mut s, move msg, mut _cmds| {
+            match move msg {
+                GuiMsg.TabReports => { s.tab = 0u8; s.status = "" }
+                GuiMsg.TabSysInfo => { s.tab = 1u8; s.status = "" }
+                GuiMsg.Refresh => {
+                    s.crashes = list_crashes()
+                    s.failed = list_failed_units()
+                    s.sysinfo_lines = fetch_sysinfo_lines()
+                    s.status = "Refreshed."
+                }
+                GuiMsg.SaveReport => {
+                    let out_path = "$home/system-report.txt"
+                    let body = std.text.join(s.sysinfo_lines, "\n")
+                    try {
+                        std.sys.write_text(out_path, "$body\n")?
+                        s.status = "Saved report to $out_path"
+                    } catch {
+                        std.sys.IoError { .. } => { s.status = "Failed to save $out_path" }
+                    }
+                }
+            }
+        },
+    )
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if args.is_empty() || args[0] == "--gui" {
+        return launch_gui()
+    }
     let mode = "check"
     let no_notify = false
 
@@ -128,9 +289,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
         if crashes.is_empty() {
             write_out("No crash reports found in /var/crash.\n")
         } else {
-            for c in crashes {
-                write_out("/var/crash/$c\n")
-            }
+            for c in crashes { write_out("/var/crash/$c\n") }
         }
         return 0
     }
@@ -144,13 +303,9 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     write_out("Linux Mint System Report (Blood)\n")
     write_out("--------------------------------\n")
     write_out("Crash reports (/var/crash): ${crashes.len()}\n")
-    for c in crashes {
-        write_out("  - $c\n")
-    }
+    for c in crashes { write_out("  - $c\n") }
     write_out("Failed systemd units:       ${failed.len()}\n")
-    for u in failed {
-        write_out("  - $u\n")
-    }
+    for u in failed { write_out("  - $u\n") }
     if crashes.is_empty() && failed.is_empty() {
         write_out("Status: OK (no system issues detected)\n")
     } else if !no_notify {

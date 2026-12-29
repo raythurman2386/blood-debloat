@@ -1,23 +1,40 @@
 // SPDX-License-Identifier: MIT
-//! Pure-Blood drop-in replacement for Linux Mint's `mintbackup` (912 lines of Python/GTK).
-//! Supports backing up & restoring home directories (with smart exclusions) and
-//! installed APT/Flatpak package lists.
+//! Pure-Blood native GUI + CLI replacement for Linux Mint's `mintbackup` (Backup Tool).
+//! - Launched with no args (or `--gui`, e.g. from Cinnamon's "Backup Tool" menu item):
+//!   opens a native Blood `pkg/ui` desktop window for Personal Data & Software Selection.
+//! - Launched with CLI subcommands: runs headlessly for scripts/automation.
 namespace mintbackup
 
-const VERSION: str = "0.1.0 (blood-debloat)"
+const VERSION: str = "0.2.0 (blood-debloat)"
 
-const USAGE: str = r#"mintbackup - lightweight pure-Blood Backup Tool (replaces Python mintbackup)
+const USAGE: str = r#"mintbackup - native Blood Backup Tool GUI & CLI (replaces Python/GTK mintbackup)
 
 Usage:
-  mintbackup backup-packages [-o FILE]             Export manually installed packages (default: ./mint-packages.list)
+  mintbackup | mintbackup --gui                    Launch Backup Tool desktop window
+  mintbackup backup-packages [-o FILE]             Export manually installed packages
   mintbackup restore-packages <FILE> [--dry-run]   Install packages from an exported list
-  mintbackup backup-home [-o ARCHIVE] [--dry-run]  Archive $HOME to .tar.gz (excludes caches/build dirs)
+  mintbackup backup-home [-o ARCHIVE] [--dry-run]  Archive $HOME to .tar.gz (excludes caches)
   mintbackup restore-home <ARCHIVE> [-d DIR]       Extract a home backup archive
   mintbackup --version | --help
 "#
 
+enum GuiMsg {
+    SetPkgPath { path: str },
+    SetHomePath { path: str },
+    RunBackupPackages,
+    RunBackupHome,
+    RunRestoreHome,
+}
+
+struct GuiState {
+    pkg_path: str,
+    home_archive: str,
+    home_dir: str,
+    status: str,
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, ui.WindowHost } {
         run_cli(std.os.args())
     }
 }
@@ -61,26 +78,20 @@ priv fn run_passthrough(argv: Vec<str>) -> u8 needs { std.sys.Process, std.sys.S
     }
 }
 
-priv fn backup_packages(out_path: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn export_packages_to(out_path: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process } {
     let cmd = std.sys.command("apt-mark")
     cmd.args = ["showmanual"]
     cmd.stdout = std.sys.Stream.Capture
     cmd.stderr = std.sys.Stream.Null
     let out = try { std.sys.Process.run_status(cmd)? } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("mintbackup: failed to run apt-mark showmanual")
-            return 1
-        }
+        std.sys.IoError { .. } => return .Err { error: "failed to run apt-mark showmanual" },
     }
     let pkgs: Vec<str> = []
     for raw in out.stdout.lines() {
         let p = raw.trim()
-        if !p.is_empty() {
-            pkgs.push(move p)
-        }
+        if !p.is_empty() { pkgs.push(move p) }
     }
     pkgs.sort()
-
     let buf = std.bytes.Bytes.with_capacity(4096)
     buf.push_str("# mintbackup (blood-debloat) manually installed APT packages\n")
     for p in pkgs {
@@ -88,16 +99,25 @@ priv fn backup_packages(out_path: str) -> u8 needs { std.sys.Fs, std.sys.Process
         buf.push_str("\n")
     }
     let txt = try { buf.to_str()? } catch {
-        std.Malformed { .. } => return 1,
+        std.Malformed { .. } => return .Err { error: "UTF-8 error" },
     }
     try { std.sys.write_text(out_path, txt)? } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("mintbackup: failed to write '$out_path'")
-            return 1
+        std.sys.IoError { .. } => return .Err { error: "cannot write $out_path" },
+    }
+    .Ok { value: pkgs.len() }
+}
+
+priv fn backup_packages(out_path: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match export_packages_to(out_path) {
+        .Ok { value: n } => {
+            write_out("Exported $n manually installed packages to $out_path\n")
+            0
+        }
+        .Err { error: e } => {
+            std.sys.Stdio.eprintln("mintbackup: $e")
+            1
         }
     }
-    write_out("Exported ${pkgs.len()} manually installed packages to $out_path\n")
-    0
 }
 
 priv fn parse_package_list(txt: str) -> Vec<str> {
@@ -149,8 +169,7 @@ priv fn default_excludes() -> Vec<str> {
     ]
 }
 
-priv fn backup_home(archive_path: str, dry_run: bool) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let home = env_or("HOME", "/tmp")
+priv fn backup_home_cmd(home: str, archive_path: str) -> Vec<str> {
     let argv: Vec<str> = ["tar", "-czf", archive_path.clone()]
     for ex in default_excludes() {
         argv.push("--exclude=$ex")
@@ -158,16 +177,19 @@ priv fn backup_home(archive_path: str, dry_run: bool) -> u8 needs { std.sys.Env,
     argv.push("-C")
     argv.push(home.clone())
     argv.push(".")
+    argv
+}
 
+priv fn backup_home(archive_path: str, dry_run: bool) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let home = env_or("HOME", "/tmp")
+    let argv = backup_home_cmd(home, archive_path)
     if dry_run {
         write_out("Dry run: ${std.text.join(argv, " ")}\n")
         return 0
     }
     write_out("Creating home backup archive at $archive_path ...\n")
     let rc = run_passthrough(argv)
-    if rc == 0 {
-        write_out("Backup complete: $archive_path\n")
-    }
+    if rc == 0 { write_out("Backup complete: $archive_path\n") }
     rc
 }
 
@@ -176,10 +198,119 @@ priv fn restore_home(archive_path: str, dest_dir: str) -> u8 needs { std.sys.Pro
     run_passthrough(["tar", "-xzf", archive_path.clone(), "-C", dest_dir.clone()])
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    if args.is_empty() {
-        write_out(USAGE)
-        return 0
+priv fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let root_bg = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(24u8, 26u8, 31u8, 1.0)),
+        pad: ui.Insets.all(16.0),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(34u8, 37u8, 44u8, 1.0)),
+        border: .Some(ui.Color.srgb(54u8, 59u8, 70u8, 1.0)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let title_st = v.style(ui.Style { color: .Some(ui.Color.srgb(242u8, 245u8, 250u8, 1.0)) })
+    let muted_st = v.style(ui.Style { color: .Some(ui.Color.srgb(158u8, 166u8, 179u8, 1.0)) })
+    let ok_st = v.style(ui.Style { color: .Some(ui.Color.srgb(92u8, 204u8, 132u8, 1.0)) })
+    let primary_btn = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(61u8, 143u8, 92u8, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(74u8, 163u8, 107u8, 1.0)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+    let sec_btn = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(48u8, 52u8, 64u8, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(62u8, 67u8, 82u8, 1.0)),
+        color: .Some(ui.Color.srgb(235u8, 238u8, 245u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: root_bg }) { mut v =>
+        v.text("hdr", "Backup Tool (Blood)", title_st)
+
+        v.col("pkg_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+            v.text("p_t", "Software Selection", title_st)
+            v.text("p_d", "Export manually installed APT packages to a portable list file.", muted_st)
+            v.field("pkg_f", "Output file path", s.pkg_path, ui.FieldSpec {}, |move p| GuiMsg.SetPkgPath { path: move p })
+            v.row("p_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.button_styled("btn_pkg_bak", "Back up Software Selection", primary_btn, GuiMsg.RunBackupPackages)
+            }
+        }
+
+        v.col("home_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+            v.text("h_t", "Personal Data (${s.home_dir})", title_st)
+            v.text("h_d", "Archive home directory to .tar.gz (auto-excludes .cache, Trash, build artifacts).", muted_st)
+            v.field("home_f", "Archive path (.tar.gz)", s.home_archive, ui.FieldSpec {}, |move p| GuiMsg.SetHomePath { path: move p })
+            v.row("h_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.button_styled("btn_home_bak", "Back up Now", primary_btn, GuiMsg.RunBackupHome)
+                v.button_styled("btn_home_res", "Restore Archive", sec_btn, GuiMsg.RunRestoreHome)
+            }
+        }
+
+        if !s.status.is_empty() {
+            v.text("st_lbl", s.status, ok_st)
+        }
+    }
+}
+
+priv fn launch_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let home = env_or("HOME", "/tmp")
+    let init = GuiState {
+        pkg_path: "$home/mint-packages.list",
+        home_archive: "$home/mint-home-backup.tar.gz",
+        home_dir: home,
+        status: "Ready.",
+    }
+    ui.app.run(
+        "Backup Tool (Blood)",
+        640.0,
+        460.0,
+        move init,
+        draw_gui,
+        |mut s, move msg, mut _cmds| {
+            match move msg {
+                GuiMsg.SetPkgPath { path } => s.pkg_path = path,
+                GuiMsg.SetHomePath { path } => s.home_archive = path,
+                GuiMsg.RunBackupPackages => {
+                    match export_packages_to(s.pkg_path) {
+                        .Ok { value: n } => s.status = "Exported $n packages to ${s.pkg_path}",
+                        .Err { error: e } => s.status = "Error: $e",
+                    }
+                }
+                GuiMsg.RunBackupHome => {
+                    let argv = backup_home_cmd(s.home_dir, s.home_archive)
+                    let cmd = std.sys.command(argv[0])
+                    cmd.args = argv.slice(1, argv.len())
+                    let ok = try {
+                        let out = std.sys.Process.run_status(cmd)?
+                        out.status == std.sys.Exit.Code { code: 0u8 }
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    s.status = if ok { "Backup saved to ${s.home_archive}" } else { "Backup failed." }
+                }
+                GuiMsg.RunRestoreHome => {
+                    let cmd = std.sys.command("tar")
+                    cmd.args = ["-xzf", s.home_archive.clone(), "-C", s.home_dir.clone()]
+                    let ok = try {
+                        let out = std.sys.Process.run_status(cmd)?
+                        out.status == std.sys.Exit.Code { code: 0u8 }
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    s.status = if ok { "Restored ${s.home_archive}" } else { "Restore failed." }
+                }
+            }
+        },
+    )
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if args.is_empty() || args[0] == "--gui" {
+        return launch_gui()
     }
     let cmd = args[0]
     if cmd == "--help" || cmd == "-h" {
