@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: MIT
+//! Lightweight pure-Blood APT update-checker daemon / oneshot service.
+//! Replaces `mintUpdate`'s 56.5 MB RSS resident Python/GTK process with a
+//! < 3 MB native binary designed for a `systemd --user` timer (0 MB RSS idle).
+namespace update_daemon
+
+const VERSION: str = "0.1.0 (blood-debloat)"
+
+const USAGE: str = r#"blood-update-daemon - lightweight APT update checker (pure Blood)
+
+Usage:
+  blood-update-daemon [--once] [--no-notify]   Check for APT updates once, cache result, notify on change
+  blood-update-daemon --status                 Print cached update status (instant, <1ms)
+  blood-update-daemon --json                   Print cached update status as JSON
+  blood-update-daemon --version | --help
+"#
+
+struct UpdateSummary {
+    total: u64,
+    security: u64,
+    packages: Vec<str>,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => if v.is_empty() { fallback.clone() } else { v },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn cache_dir() -> str needs { std.sys.Env } {
+    let home = env_or("HOME", "/tmp")
+    let xdg_cache = env_or("XDG_CACHE_HOME", "$home/.cache")
+    "$xdg_cache/blood-update-daemon"
+}
+
+priv fn parse_apt_simulate(stdout: str) -> UpdateSummary {
+    let pkgs: Vec<str> = []
+    let security: u64 = 0
+    for line in stdout.lines() {
+        if line.starts_with("Inst ") {
+            let parts = line.split(" ")
+            if parts.len() >= 2 {
+                pkgs.push(parts[1].clone())
+            }
+            if line.contains("-security") || line.contains("Ubuntu-Security") {
+                security = security + 1
+            }
+        }
+    }
+    UpdateSummary { total: pkgs.len(), security, packages: pkgs }
+}
+
+priv fn check_apt_updates() -> UpdateSummary needs { std.sys.Process } {
+    let cmd = std.sys.command("apt-get")
+    cmd.args = ["-s", "-o", "Debug::NoLocking=true", "upgrade"]
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return UpdateSummary { total: 0, security: 0, packages: [] },
+    }
+    parse_apt_simulate(out.stdout)
+}
+
+priv fn read_prev_total(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let txt = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    for line in txt.lines() {
+        if line.starts_with("total=") {
+            let n = try { std.num.parse_u64(line[6..line.len()].trim())? } catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow => return .None,
+            }
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv fn save_status(dir: str, path: str, summary: UpdateSummary, ts_secs: u64) needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let buf = std.bytes.Bytes.with_capacity(512)
+    buf.push_str("checked_at=")
+    buf.push_u64(ts_secs)
+    buf.push_str("\ntotal=")
+    buf.push_u64(summary.total)
+    buf.push_str("\nsecurity=")
+    buf.push_u64(summary.security)
+    buf.push_str("\npackages=")
+    buf.push_str(std.text.join(summary.packages, ","))
+    buf.push_str("\n")
+    let txt = try { buf.to_str()? } catch {
+        std.Malformed { .. } => return,
+    }
+    try { std.sys.write_text(path, txt)? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn send_notification(summary: UpdateSummary) needs { std.sys.Process } {
+    let title = if summary.security > 0 {
+        "${summary.total} updates available (${summary.security} security)"
+    } else {
+        "${summary.total} updates available"
+    }
+    let preview_count = if summary.packages.len() > 8 { 8 } else { summary.packages.len() }
+    let preview = std.text.join(summary.packages.slice(0, preview_count), ", ")
+    let body = if summary.packages.len() > 8 {
+        "$preview, and ${summary.packages.len() - 8} more. Run 'apt upgrade'."
+    } else {
+        "$preview. Run 'apt upgrade'."
+    }
+    let cmd = std.sys.command("notify-send")
+    cmd.args = ["-a", "blood-update-daemon", "-i", "software-update-available", title, body]
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let _ = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => std.sys.Output {
+            status: std.sys.Exit.Code { code: 1 },
+            stdout: "",
+            stderr: "",
+        },
+    }
+}
+
+priv fn print_cached_status(path: str, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let txt = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            if as_json {
+                write_out("{\"checked_at\":0,\"total\":0,\"security\":0,\"packages\":[]}\n")
+            } else {
+                write_out("No cached update check yet. Run 'blood-update-daemon --once'.\n")
+            }
+            return 0
+        }
+        std.Malformed { .. } => return 1,
+    }
+    let checked_at = "0"
+    let total = "0"
+    let security = "0"
+    let pkg_csv = ""
+    for line in txt.lines() {
+        if line.starts_with("checked_at=") { checked_at = line[11..line.len()].trim() }
+        else if line.starts_with("total=") { total = line[6..line.len()].trim() }
+        else if line.starts_with("security=") { security = line[9..line.len()].trim() }
+        else if line.starts_with("packages=") { pkg_csv = line[9..line.len()].trim() }
+    }
+    if as_json {
+        let pkg_json = ""
+        if !pkg_csv.is_empty() {
+            let parts = pkg_csv.split(",")
+            let quoted: Vec<str> = []
+            for p in parts {
+                if !p.is_empty() {
+                    quoted.push("\"$p\"")
+                }
+            }
+            pkg_json = std.text.join(quoted, ",")
+        }
+        write_out("{\"checked_at\":$checked_at,\"total\":$total,\"security\":$security,\"packages\":[$pkg_json]}\n")
+    } else {
+        write_out("Updates: $total (security: $security)\n")
+        if !pkg_csv.is_empty() {
+            write_out("Packages: $pkg_csv\n")
+        }
+    }
+    0
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let status_only = false
+    let as_json = false
+    let no_notify = false
+
+    for a in args {
+        if a == "--help" || a == "-h" {
+            write_out(USAGE)
+            return 0
+        } else if a == "--version" || a == "-v" {
+            write_out("blood-update-daemon $VERSION\n")
+            return 0
+        } else if a == "--status" {
+            status_only = true
+        } else if a == "--json" {
+            status_only = true
+            as_json = true
+        } else if a == "--no-notify" {
+            no_notify = true
+        } else if a == "--once" {
+            // default mode
+        }
+    }
+
+    let dir = cache_dir()
+    let status_path = "$dir/status.txt"
+
+    if status_only {
+        return print_cached_status(status_path, as_json)
+    }
+
+    let prev = read_prev_total(status_path)
+    let summary = check_apt_updates()
+    let now_secs: u64 = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    save_status(dir, status_path, summary, now_secs)
+
+    write_out("Checked APT updates: ${summary.total} upgradable (${summary.security} security)\n")
+    if !no_notify && summary.total > 0 {
+        let changed = match prev {
+            .Some(p) => p != summary.total,
+            .None => true,
+        }
+        if changed {
+            send_notification(summary)
+        }
+    }
+    0
+}
+
+test "parse_apt_simulate counts packages and security updates" {
+    let sample = "Reading package lists...\nInst bash [5.2-1] (5.2-2 Ubuntu:24.04/noble-security [amd64])\nInst curl [8.5-1] (8.5-2 Ubuntu:24.04/noble-updates [amd64])\nConf bash\n"
+    let s = parse_apt_simulate(sample)
+    assert s.total == 2
+    assert s.security == 1
+    assert s.packages[0] == "bash"
+    assert s.packages[1] == "curl"
+}

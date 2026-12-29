@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood drop-in replacement for Linux Mint's `/usr/local/bin/apt` (206 lines of Python 3).
+//! Eliminates Python interpreter startup overhead on every `apt` invocation and
+//! performs `sort` and `highlight-mint` in-process instead of piping through subprocesses.
+namespace mint_apt
+
+const USAGE: str = r#"
+This is the Linux Mint "apt" command (pure-Blood drop-in).
+
+This command acts as a wrapper for the APT package manager and many other useful tools such as apt-get, apt-cache, apt-mark, dpkg, aptitude...etc.
+
+To use the upstream apt command directly type /usr/bin/apt.
+
+Usage: apt command [options]
+       apt help command [options]
+
+Commands:
+  add-repository   - Add entries to apt sources.list
+  autoclean        - Erase cache for packages no longer available
+  autopurge        - Erase system-wide config files left by removed packages
+  autoremove       - Remove dependency packages no longer required
+  build            - Build binary or source packages from sources
+  build-dep        - Configure build-dependencies for source packages
+  changelog        - View a package's changelog
+  check            - Verify there are no broken dependencies
+  clean            - Erase downloaded archive files
+  contains         - List packages containing a file
+  content          - List files contained in and installed by a package(s)
+  deb              - Install a local .deb package
+  depends          - Show package dependency information
+  dist-upgrade     - Fully upgrade the system by allowing other package changes
+  download         - Download packages to the current working directory
+  edit-sources     - Edit /etc/apt/sources.list with your preferred text editor
+  dselect-upgrade  - Follow dselect selections
+  full-upgrade     - Same as 'dist-upgrade'
+  held             - List all held packages
+  help             - Show help for a command
+  hold             - Hold a package
+  install          - Install and/or upgrade packages
+  list             - List packages handled by the system (e.g., installed)
+  policy           - Show policy settings
+  purge            - Remove packages and their system-wide configuration files
+  recommends       - List missing recommended packages for a particular package
+  rdepends         - Show reverse dependency information for a package
+  reinstall        - Reinstall packages or install if not yet installed
+  remove           - Remove packages
+  search           - Search for a package by name and/or expression
+  show             - Display detailed information about a package
+  showhold         - Same as 'held'
+  showsrc          - Display source package records matching the given package
+  source           - Download source archives
+  sources          - Same as 'edit-sources'
+  unhold           - Unhold a package
+  update           - Download lists of new/upgradable packages
+  upgrade          - Perform a safe upgrade
+  version          - Show the installed version of a package
+"#
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn is_root() -> bool needs { std.sys.Fs } {
+    let txt = try { std.sys.Fs.read_text("/proc/self/status")? } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    for line in txt.lines() {
+        if line.starts_with("Uid:") {
+            let rest = line[4..line.len()].trim()
+            let parts = rest.split("\t")
+            if !parts.is_empty() && parts[0].trim() == "0" {
+                return true
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn str_in(needle: str, list: Vec<str>) -> bool {
+    for item in list {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_alias(cmd: str) -> str {
+    if cmd == "dist-upgrade" { return "full-upgrade" }
+    if cmd == "sources" { return "edit-sources" }
+    if cmd == "held" { return "showhold" }
+    cmd.clone()
+}
+
+priv fn needs_sudo(cmd: str, opts: Vec<str>) -> bool {
+    let sudo_cmds: Vec<str> = [
+        "autoremove", "install", "remove", "purge", "update", "upgrade",
+        "full-upgrade", "edit-sources", "clean", "dselect-upgrade", "build-dep",
+        "check", "autoclean", "reinstall", "deb", "hold", "unhold",
+        "add-repository", "markauto", "markmanual", "autopurge",
+    ]
+    if !str_in(cmd, sudo_cmds) {
+        return false
+    }
+    let sim_cmds: Vec<str> = [
+        "autoremove", "install", "remove", "purge", "upgrade", "full-upgrade",
+        "clean", "dselect-upgrade", "build-dep", "check", "autoclean", "reinstall",
+    ]
+    if str_in(cmd, sim_cmds) {
+        let sim_flags: Vec<str> = [
+            "-s", "--simulate", "--just-print", "--dry-run", "--recon", "--no-act",
+        ]
+        for o in opts {
+            if str_in(o, sim_flags) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn highlight_line(line: str, terms: Vec<str>) -> str {
+    let cur = line.clone()
+    for term in terms {
+        if term.is_empty() || term.starts_with("-") {
+            continue
+        }
+        let hay = ascii_lower(cur)
+        let pat = ascii_lower(term)
+        if hay.len() != cur.len() || !hay.contains(pat) {
+            continue
+        }
+        let out = std.bytes.Bytes.with_capacity(cur.len() + 16)
+        let pos: u64 = 0
+        while pos < hay.len() {
+            let found: Option<u64> = try { .Some(hay.find_from(pat, pos)?) } catch {
+                std.NotFound => .None,
+            }
+            match found {
+                .Some(idx) => {
+                    if idx > pos {
+                        out.push_str(cur[pos..idx])
+                    }
+                    out.push_str("\x1b[1;32m")
+                    out.push_str(cur[idx..(idx + pat.len())])
+                    out.push_str("\x1b[0m")
+                    pos = idx + pat.len()
+                }
+                .None => {
+                    out.push_str(cur[pos..cur.len()])
+                    pos = hay.len()
+                }
+            }
+        }
+        cur = try { out.to_str()? } catch {
+            std.Malformed { .. } => cur,
+        }
+    }
+    cur
+}
+
+priv fn exit_to_u8(e: std.sys.Exit) -> u8 {
+    match e {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => 128u8 + number,
+        std.sys.Exit.Unknown => 1,
+    }
+}
+
+priv fn run_passthrough(argv: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if argv.is_empty() {
+        return 1
+    }
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("apt: failed to execute '${argv[0]}'")
+            return 127
+        }
+    }
+    let status = try { std.sys.IoChild.wait(move child)? } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    exit_to_u8(status)
+}
+
+priv fn run_captured_postprocess(argv: Vec<str>, do_sort: bool, do_highlight: bool, terms: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if argv.is_empty() {
+        return 1
+    }
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Inherit
+
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("apt: failed to execute '${argv[0]}'")
+            return 127
+        }
+    }
+
+    let lines = out.stdout.lines()
+    if do_sort {
+        lines.sort()
+    }
+    let use_color = do_highlight && std.sys.Stdio.is_tty(1)
+    let buf = std.bytes.Bytes.with_capacity(out.stdout.len() + 256)
+    for line in lines {
+        if use_color {
+            buf.push_str(highlight_line(line, terms))
+        } else {
+            buf.push_str(line)
+        }
+        buf.push_str("\n")
+    }
+    if !buf.is_empty() {
+        try { std.sys.Stdio.write_out(buf.view_of())? } catch {
+            std.sys.IoError { .. } => {}
+        }
+    }
+    exit_to_u8(out.status)
+}
+
+priv fn build_command(
+    raw_cmd: str,
+    argoptions: Vec<str>,
+    has_mint_changelog: bool,
+    columns: str,
+) -> Option<Vec<str>> {
+    let cmd = resolve_alias(raw_cmd)
+    let out: Vec<str> = []
+
+    let apt_cmds: Vec<str> = [
+        "autoremove", "list", "show", "install", "remove", "purge",
+        "update", "upgrade", "full-upgrade", "edit-sources", "showsrc", "autopurge",
+    ]
+    let aptget_cmds: Vec<str> = [
+        "clean", "dselect-upgrade", "build-dep", "check", "autoclean", "source", "moo",
+    ]
+    let aptcache_cmds: Vec<str> = ["stats", "depends", "rdepends", "policy"]
+    let aptmark_cmds: Vec<str> = ["showhold", "hold", "unhold"]
+
+    if str_in(cmd, apt_cmds) {
+        out.push("/usr/bin/apt")
+        out.push(cmd)
+    } else if str_in(cmd, aptget_cmds) {
+        out.push("apt-get")
+        out.push(cmd)
+    } else if cmd == "reinstall" {
+        out.push("aptitude")
+        out.push(cmd)
+    } else if str_in(cmd, aptcache_cmds) {
+        out.push("apt-cache")
+        out.push(cmd)
+    } else if cmd == "changelog" {
+        if has_mint_changelog {
+            out.push("/usr/lib/python3/dist-packages/mintcommon/apt_changelog.py")
+        } else {
+            out.push("aptitude")
+            out.push("changelog")
+        }
+    } else if cmd == "recommends" {
+        out.push("/usr/lib/linuxmint/mintsystem/mint-apt-recommends.py")
+    } else if str_in(cmd, aptmark_cmds) {
+        out.push("apt-mark")
+        out.push(cmd)
+    } else if cmd == "markauto" {
+        out.push("apt-mark")
+        out.push("auto")
+    } else if cmd == "markmanual" {
+        out.push("apt-mark")
+        out.push("manual")
+    } else if cmd == "contains" {
+        out.push("dpkg")
+        out.push("-S")
+    } else if cmd == "content" {
+        out.push("dpkg")
+        out.push("-L")
+    } else if cmd == "deb" {
+        out.push("dpkg")
+        out.push("-i")
+    } else if cmd == "build" {
+        out.push("dpkg-buildpackage")
+    } else if cmd == "download" {
+        out.push("/usr/lib/linuxmint/mintsystem/mint-apt-download.py")
+    } else if cmd == "add-repository" {
+        out.push("add-apt-repository")
+    } else if cmd == "search" {
+        out.push("aptitude")
+        out.push("-w")
+        out.push(columns.clone())
+        out.push("search")
+    } else {
+        return .None
+    }
+
+    for o in argoptions {
+        out.push(o.clone())
+    }
+    .Some(out)
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    for a in args {
+        if a == "--version" {
+            let cmd = std.sys.command("/usr/bin/apt")
+            cmd.args = ["--version"]
+            let ver_out: Option<str> = try {
+                let res = std.sys.Process.run_status(cmd)?
+                let lines = res.stdout.lines()
+                if !lines.is_empty() { .Some(lines[0].clone()) } else { .None }
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match ver_out {
+                .Some(v) => write_out("$v (Mint wrapper - Blood)\n"),
+                .None => write_out("apt (Mint wrapper - Blood) - version info unavailable\n"),
+            }
+            return 0
+        }
+    }
+
+    if args.is_empty() {
+        write_out(USAGE)
+        return 1
+    }
+
+    let argcommand = args[0].clone()
+    let argoptions = args.slice(1, args.len())
+
+    // Handle options placed before install/remove/update/clean
+    let rotatable: Vec<str> = ["install", "remove", "update", "clean"]
+    for target_cmd in rotatable {
+        if argcommand.starts_with("-") && str_in(target_cmd, argoptions) {
+            let guard: u64 = 0
+            while argcommand != target_cmd && guard <= argoptions.len() {
+                if argoptions.is_empty() {
+                    break
+                }
+                let next_cmd = argoptions[0].clone()
+                let shifted = argoptions.slice(1, argoptions.len())
+                shifted.push(argcommand.clone())
+                argcommand = next_cmd
+                argoptions = shifted
+                guard = guard + 1
+            }
+        }
+    }
+
+    let show_help = false
+    if argcommand == "help" {
+        if argoptions.is_empty() {
+            write_out(USAGE)
+            return 1
+        }
+        show_help = true
+        argcommand = argoptions[0].clone()
+        argoptions = argoptions.slice(1, argoptions.len())
+    }
+
+    argcommand = resolve_alias(argcommand)
+
+    // Special case: `apt version <pkg>`
+    if argcommand == "version" && !show_help {
+        let cmd = std.sys.command("dpkg-query")
+        let qargs: Vec<str> = ["-f", "$${Version}\n", "-W"]
+        for o in argoptions {
+            qargs.push(o.clone())
+        }
+        cmd.args = qargs
+        cmd.stderr = std.sys.Stream.Null
+        let ver = try {
+            let res = std.sys.Process.run_status(cmd)?
+            res.stdout
+        } catch {
+            std.sys.IoError { .. } => "",
+        }
+        if !ver.is_empty() {
+            write_out(ver)
+        }
+        return 0
+    }
+
+    let has_changelog = try {
+        std.sys.Fs.exists("/usr/lib/python3/dist-packages/mintcommon/apt_changelog.py")?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let cols = match std.sys.Env.var("COLUMNS") {
+        .Some(c) => if c.is_empty() { "80" } else { c },
+        .None => "80",
+    }
+
+    let cmd_argv = match build_command(argcommand, argoptions, has_changelog, cols) {
+        .Some(v) => v,
+        .None => {
+            if argcommand == "version" && show_help {
+                let v: Vec<str> = ["dpkg-query", "-f", "$${Version}", "-W"]
+                for o in argoptions { v.push(o.clone()) }
+                v
+            } else {
+                write_out(USAGE)
+                return 1
+            }
+        }
+    }
+
+    if !is_root() && needs_sudo(argcommand, argoptions) {
+        let prefixed: Vec<str> = ["sudo"]
+        for tok in cmd_argv {
+            prefixed.push(tok.clone())
+        }
+        cmd_argv = prefixed
+    }
+
+    if show_help {
+        let opt_str = std.text.join(argoptions, " ")
+        let cmd_str = std.text.join(cmd_argv, " ")
+        write_out("\"apt $argcommand $opt_str\" is equivalent to \"$cmd_str\"\n")
+        return 0
+    }
+
+    let do_sort = argcommand == "content" || argcommand == "contains"
+    let do_highlight = (argcommand == "content" || argcommand == "version" || argcommand == "policy" || argcommand == "depends" || argcommand == "rdepends" || argcommand == "search") && !argoptions.is_empty()
+
+    if do_sort || do_highlight {
+        run_captured_postprocess(cmd_argv, do_sort, do_highlight, argoptions)
+    } else {
+        run_passthrough(cmd_argv)
+    }
+}
+
+test "aliases and sudo detection match Linux Mint apt" {
+    assert resolve_alias("dist-upgrade") == "full-upgrade"
+    assert resolve_alias("held") == "showhold"
+    assert needs_sudo("install", ["htop"])
+    assert !needs_sudo("install", ["-s", "htop"])
+    assert !needs_sudo("policy", ["bash"])
+}
+
+test "build_command translates subcommands" {
+    let c1 = build_command("contains", ["/bin/bash"], false, "80")
+    assert c1 == .Some(["dpkg", "-S", "/bin/bash"])
+    let c2 = build_command("markauto", ["vim"], false, "80")
+    assert c2 == .Some(["apt-mark", "auto", "vim"])
+}

@@ -1,0 +1,9 @@
+[Unit]
+Description=Lightweight Blood APT update checker (replaces mintUpdate daemon)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/blood-update-daemon --once
+Nice=10
+IOSchedulingClass=idle

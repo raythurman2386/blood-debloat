@@ -1,0 +1,7 @@
+Package {
+    name: "mint_search"
+    version: "0.1.0"
+    src: "src"
+    entry: "mint_search.main"
+    caps: [.Fs, .Stdio, .Env]
+}

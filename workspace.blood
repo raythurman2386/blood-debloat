@@ -1,0 +1,9 @@
+Workspace {
+    members: [
+        "packages/neofetch",
+        "packages/xdg-open",
+        "packages/search",
+        "packages/apt",
+        "packages/update-daemon",
+    ]
+}

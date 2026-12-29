@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic lightweight Blood APT update check (0 MB RSS idle)
+
+[Timer]
+OnStartupSec=2min
+OnUnitActiveSec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

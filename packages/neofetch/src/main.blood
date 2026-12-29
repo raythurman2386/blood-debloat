@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood drop-in replacement for `/usr/bin/neofetch` (10,573 lines of bash).
+//! Reads system information directly from `/proc`, `/sys`, and `/etc` in a few
+//! milliseconds with zero subshell bloat.
+namespace neofetch
+
+const VERSION: str = "0.1.0 (blood-debloat)"
+
+struct InfoLine {
+    label: str,
+    value: str,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn read_file_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => if v.is_empty() { fallback.clone() } else { v },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn get_hostname() -> str needs { std.sys.Fs } {
+    match read_file_opt("/proc/sys/kernel/hostname") {
+        .Some(s) => s.trim(),
+        .None => match read_file_opt("/etc/hostname") {
+            .Some(s) => s.trim(),
+            .None => "localhost",
+        },
+    }
+}
+
+priv fn get_os() -> str needs { std.sys.Fs } {
+    let name = "Linux"
+    if read_file_opt("/etc/os-release") is .Some(txt) {
+        for line in txt.lines() {
+            if line.starts_with("PRETTY_NAME=") {
+                let raw = line[12..line.len()].trim()
+                name = raw.replace("\"", "")
+                break
+            }
+        }
+    }
+    "$name x86_64"
+}
+
+priv fn get_host_model() -> str needs { std.sys.Fs } {
+    let p_name = match read_file_opt("/sys/devices/virtual/dmi/id/product_name") {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+    let p_ver = match read_file_opt("/sys/devices/virtual/dmi/id/product_version") {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+    if p_name.is_empty() && p_ver.is_empty() {
+        return ""
+    }
+    if p_ver.is_empty() || p_ver == "None" || p_ver == "Default string" || p_ver == p_name {
+        return p_name
+    }
+    "$p_name $p_ver"
+}
+
+priv fn get_kernel() -> str needs { std.sys.Fs } {
+    match read_file_opt("/proc/sys/kernel/osrelease") {
+        .Some(s) => s.trim(),
+        .None => "unknown",
+    }
+}
+
+priv fn get_uptime() -> str needs { std.sys.Fs } {
+    let txt = match read_file_opt("/proc/uptime") {
+        .Some(s) => s,
+        .None => return "unknown",
+    }
+    let parts = txt.trim().split(" ")
+    if parts.is_empty() {
+        return "unknown"
+    }
+    let sec_part = parts[0].split(".")
+    if sec_part.is_empty() {
+        return "unknown"
+    }
+    let total_secs: u64 = try { std.num.parse_u64(sec_part[0])? } catch {
+        std.Malformed { .. } => return "unknown",
+        std.Overflow => return "unknown",
+    }
+    let days = total_secs / 86400
+    let hours = (total_secs % 86400) / 3600
+    let mins = (total_secs % 3600) / 60
+
+    let segs: Vec<str> = []
+    if days > 0 {
+        let u = if days == 1 { "day" } else { "days" }
+        segs.push("$days $u")
+    }
+    if hours > 0 {
+        let u = if hours == 1 { "hour" } else { "hours" }
+        segs.push("$hours $u")
+    }
+    if mins > 0 || segs.is_empty() {
+        let u = if mins == 1 { "min" } else { "mins" }
+        segs.push("$mins $u")
+    }
+    std.text.join(segs, ", ")
+}
+
+priv fn get_packages() -> str needs { std.sys.Fs } {
+    let dpkg_count: u64 = 0
+    if read_file_opt("/var/lib/dpkg/status") is .Some(txt) {
+        let needle = "Status: install ok installed"
+        let pos: u64 = 0
+        while pos < txt.len() {
+            let found: Option<u64> = try { .Some(txt.find_from(needle, pos)?) } catch {
+                std.NotFound => .None,
+            }
+            match found {
+                .Some(idx) => {
+                    dpkg_count = dpkg_count + 1
+                    pos = idx + needle.len()
+                }
+                .None => break,
+            }
+        }
+    }
+    let flatpak_count: u64 = 0
+    let fp_entries = try { std.sys.Fs.list("/var/lib/flatpak/app")? } catch {
+        std.sys.IoError { .. } => [],
+    }
+    for e in fp_entries {
+        if e.kind == std.sys.FileKind.Dir {
+            flatpak_count = flatpak_count + 1
+        }
+    }
+
+    let parts: Vec<str> = []
+    if dpkg_count > 0 {
+        parts.push("$dpkg_count (dpkg)")
+    }
+    if flatpak_count > 0 {
+        parts.push("$flatpak_count (flatpak)")
+    }
+    if parts.is_empty() {
+        return "0"
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn get_shell() -> str needs { std.sys.Env } {
+    let sh = env_or("SHELL", "sh")
+    let parts = sh.split("/")
+    if parts.is_empty() { sh } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn get_resolution() -> str needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("/sys/class/drm")? } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    for e in entries {
+        if e.name.starts_with("card") && e.name.contains("-") {
+            let status_path = "/sys/class/drm/${e.name}/status"
+            if read_file_opt(status_path) is .Some(st) {
+                if st.trim() == "connected" {
+                    let modes_path = "/sys/class/drm/${e.name}/modes"
+                    if read_file_opt(modes_path) is .Some(m) {
+                        let lines = m.lines()
+                        if !lines.is_empty() && !lines[0].trim().is_empty() {
+                            return lines[0].trim()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn get_de() -> str needs { std.sys.Env } {
+    let de = env_or("XDG_CURRENT_DESKTOP", "")
+    if !de.is_empty() {
+        return de
+    }
+    env_or("DESKTOP_SESSION", "")
+}
+
+priv fn get_terminal() -> str needs { std.sys.Env } {
+    let tp = env_or("TERM_PROGRAM", "")
+    if !tp.is_empty() {
+        return tp
+    }
+    env_or("TERM", "")
+}
+
+priv fn get_cpu() -> str needs { std.sys.Fs } {
+    let model = ""
+    let cores: u64 = 0
+    if read_file_opt("/proc/cpuinfo") is .Some(txt) {
+        for line in txt.lines() {
+            if line.starts_with("model name") {
+                cores = cores + 1
+                if model.is_empty() {
+                    let idx_opt: Option<u64> = try { .Some(line.find(":")?) } catch {
+                        std.NotFound => .None,
+                    }
+                    if idx_opt is .Some(idx) {
+                        model = line[(idx + 1)..line.len()].trim()
+                        model = model.replace("(R)", "")
+                        model = model.replace("(TM)", "")
+                        model = model.replace("CPU ", "")
+                        model = model.replace("Core ", "")
+                    }
+                }
+            }
+        }
+    }
+    if model.is_empty() {
+        return "unknown"
+    }
+    let freq_str = ""
+    if read_file_opt("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq") is .Some(khz_txt) {
+        let khz_opt: Option<u64> = try { .Some(std.num.parse_u64(khz_txt.trim())?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow => .None,
+        }
+        if khz_opt is .Some(khz) {
+            let ghz_int = khz / 1_000_000
+            let ghz_frac = (khz % 1_000_000) / 1_000
+            let pad = if ghz_frac < 10 {
+                "00$ghz_frac"
+            } else if ghz_frac < 100 {
+                "0$ghz_frac"
+            } else {
+                "$ghz_frac"
+            }
+            freq_str = " @ ${ghz_int}.${pad}GHz"
+        }
+    }
+    "$model ($cores)$freq_str"
+}
+
+priv fn lookup_pci_name(vendor_hex: str, device_hex: str) -> Option<str> needs { std.sys.Fs } {
+    let vid = vendor_hex.trim().replace("0x", "")
+    let did = device_hex.trim().replace("0x", "")
+    let txt = match read_file_opt("/usr/share/misc/pci.ids") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let vneedle = "\n$vid  "
+    let vpos: u64 = try { txt.find_from(vneedle, 0)? } catch {
+        std.NotFound => return .None,
+    }
+    let vline_start = vpos + vneedle.len()
+    let vline_end: u64 = try { txt.find_from("\n", vline_start)? } catch {
+        std.NotFound => txt.len(),
+    }
+    let vendor_name = txt[vline_start..vline_end].trim()
+        .replace(" Corporation", "")
+        .replace(" Inc.", "")
+
+    let dneedle = "\n\t$did  "
+    let dpos: u64 = try { txt.find_from(dneedle, vline_end)? } catch {
+        std.NotFound => return .Some(vendor_name),
+    }
+    let dline_start = dpos + dneedle.len()
+    let dline_end: u64 = try { txt.find_from("\n", dline_start)? } catch {
+        std.NotFound => txt.len(),
+    }
+    let device_name = txt[dline_start..dline_end].trim()
+    .Some("$vendor_name $device_name")
+}
+
+priv fn get_gpu() -> str needs { std.sys.Fs, std.sys.Process } {
+    // Zero-subprocess fast path: read DRM sysfs vendor/device + /usr/share/misc/pci.ids
+    let entries = try { std.sys.Fs.list("/sys/class/drm")? } catch {
+        std.sys.IoError { .. } => [],
+    }
+    for e in entries {
+        if e.name.starts_with("card") && !e.name.contains("-") {
+            let v_opt = read_file_opt("/sys/class/drm/${e.name}/device/vendor")
+            let d_opt = read_file_opt("/sys/class/drm/${e.name}/device/device")
+            if v_opt is .Some(v) && d_opt is .Some(d) {
+                if lookup_pci_name(v, d) is .Some(name) {
+                    return name
+                }
+            }
+        }
+    }
+    // Fallback to lspci -mm only if sysfs/pci.ids lookup fails
+    let cmd = std.sys.command("lspci")
+    cmd.args = ["-mm"]
+    let out_opt: Option<str> = try {
+        let out = std.sys.Process.run_status(cmd)?
+        .Some(out.stdout)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if out_opt is .Some(txt) {
+        for line in txt.lines() {
+            if line.contains("VGA compatible controller") || line.contains("3D controller") || line.contains("Display controller") {
+                let parts = line.split("\"")
+                if parts.len() >= 6 {
+                    let vendor = parts[3].replace(" Corporation", "").replace(" Inc.", "")
+                    let device = parts[5]
+                    return "$vendor $device"
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn parse_mem_kb(line: str) -> u64 {
+    let idx_opt: Option<u64> = try { .Some(line.find(":")?) } catch {
+        std.NotFound => .None,
+    }
+    let rest = match idx_opt {
+        .Some(idx) => line[(idx + 1)..line.len()].trim(),
+        .None => return 0,
+    }
+    let parts = rest.split(" ")
+    if parts.is_empty() {
+        return 0
+    }
+    try { std.num.parse_u64(parts[0])? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow => 0,
+    }
+}
+
+priv fn get_memory() -> str needs { std.sys.Fs } {
+    let txt = match read_file_opt("/proc/meminfo") {
+        .Some(s) => s,
+        .None => return "unknown",
+    }
+    let total_kb: u64 = 0
+    let avail_kb: u64 = 0
+    for line in txt.lines() {
+        if line.starts_with("MemTotal:") {
+            total_kb = parse_mem_kb(line)
+        } else if line.starts_with("MemAvailable:") {
+            avail_kb = parse_mem_kb(line)
+        }
+    }
+    if total_kb == 0 {
+        return "unknown"
+    }
+    let used_kb = if total_kb > avail_kb { total_kb - avail_kb } else { 0 }
+    let used_mib = used_kb / 1024
+    let total_mib = total_kb / 1024
+    let pct = (used_kb * 100) / total_kb
+    "${used_mib}MiB / ${total_mib}MiB (${pct}%)"
+}
+
+priv fn mint_logo() -> Vec<str> {
+    [
+        "             ...-:::::-...              ",
+        "          .-MMMMMMMMMMMMMMM-.           ",
+        "      .-MMMM`..-:::::::-..`MMMM-.       ",
+        "    .:MMMM.:MMMMMMMMMMMMMMM:.MMMM:.     ",
+        "   -MMM-M---MMMMMMMMMMMMMMMMMMM.MMM-    ",
+        " `:MMM:MM`  :MMMM:....::-...-MMMM:MMM:` ",
+        " :MMM:MMM`  :MM:`  ``    ``  `:MMM:MMM: ",
+        ".MMM.MMMM`  :MM.  -MM.  .MM-  `MMMM.MMM.",
+        ":MMM:MMMM`  :MM.  -MM-  .MM:  `MMMM-MMM:",
+        ":MMM:MMMM`  :MM.  -MM-  .MM:  `MMMM:MMM:",
+        ":MMM:MMMM`  :MM.  -MM-  .MM:  `MMMM-MMM:",
+        ".MMM.MMMM`  :MM:--:MM:--:MM:  `MMMM.MMM.",
+        " :MMM:MMM-  `-MMMMMMMMMMMM-`  -MMM-MMM: ",
+        "  :MMM:MMM:`                `:MMM:MMM:  ",
+        "   .MMM.MMMM:--------------:MMMM.MMM.   ",
+        "     '-MMMM.-MMMMMMMMMMMMMM-.MMMM-'     ",
+        "       '.-MMMM``--:::::--``MMMM-.'      ",
+        "            '-MMMMMMMMMMMMM-'           ",
+        "               ``-:::::-``              ",
+    ]
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let stdout_mode = false
+    let no_logo = false
+    let no_color = false
+
+    for a in args {
+        if a == "--version" || a == "-v" {
+            write_out("neofetch $VERSION\n")
+            return 0
+        } else if a == "--help" || a == "-h" {
+            write_out("Usage: neofetch [--stdout] [--off] [--no_color] [--version] [--help]\n")
+            return 0
+        } else if a == "--stdout" {
+            stdout_mode = true
+            no_logo = true
+            no_color = true
+        } else if a == "--off" || a == "--no_logo" {
+            no_logo = true
+        } else if a == "--no_color" {
+            no_color = true
+        }
+    }
+
+    if !std.sys.Stdio.is_tty(1) {
+        no_color = true
+    }
+
+    let user = env_or("USER", "user")
+    let host = get_hostname()
+    let header_plain = "$user@$host"
+
+    let dash = std.bytes.Bytes.with_capacity(header_plain.len())
+    let di: u64 = 0
+    while di < header_plain.len() {
+        dash.push_byte(45u8) // '-'
+        di = di + 1
+    }
+    let sep = try { dash.to_str()? } catch {
+        std.Malformed { .. } => "--------",
+    }
+
+    let items: Vec<InfoLine> = []
+    items.push(InfoLine { label: "OS", value: get_os() })
+    let model = get_host_model()
+    if !model.is_empty() {
+        items.push(InfoLine { label: "Host", value: model })
+    }
+    items.push(InfoLine { label: "Kernel", value: get_kernel() })
+    items.push(InfoLine { label: "Uptime", value: get_uptime() })
+    items.push(InfoLine { label: "Packages", value: get_packages() })
+    items.push(InfoLine { label: "Shell", value: get_shell() })
+    let res = get_resolution()
+    if !res.is_empty() {
+        items.push(InfoLine { label: "Resolution", value: res })
+    }
+    let de = get_de()
+    if !de.is_empty() {
+        items.push(InfoLine { label: "DE", value: de })
+    }
+    let term = get_terminal()
+    if !term.is_empty() {
+        items.push(InfoLine { label: "Terminal", value: term })
+    }
+    items.push(InfoLine { label: "CPU", value: get_cpu() })
+    let gpu = get_gpu()
+    if !gpu.is_empty() {
+        items.push(InfoLine { label: "GPU", value: gpu })
+    }
+    items.push(InfoLine { label: "Memory", value: get_memory() })
+
+    let right: Vec<str> = []
+    if no_color {
+        right.push(header_plain)
+        right.push(sep)
+        for it in items {
+            right.push("${it.label}: ${it.value}")
+        }
+    } else {
+        right.push("\x1b[1;32m$user\x1b[0m@\x1b[1;32m$host\x1b[0m")
+        right.push(sep)
+        for it in items {
+            right.push("\x1b[1;32m${it.label}\x1b[0m: ${it.value}")
+        }
+        right.push("")
+        right.push("\x1b[40m   \x1b[41m   \x1b[42m   \x1b[43m   \x1b[44m   \x1b[45m   \x1b[46m   \x1b[47m   \x1b[0m")
+        right.push("\x1b[100m   \x1b[101m   \x1b[102m   \x1b[103m   \x1b[104m   \x1b[105m   \x1b[106m   \x1b[107m   \x1b[0m")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+    if no_logo || stdout_mode {
+        for r in right {
+            out.push_str(r)
+            out.push_str("\n")
+        }
+    } else {
+        let logo = mint_logo()
+        let rows = if logo.len() > right.len() { logo.len() } else { right.len() }
+        let r: u64 = 0
+        while r < rows {
+            if r < logo.len() {
+                if !no_color {
+                    out.push_str("\x1b[1;32m")
+                    out.push_str(logo[r])
+                    out.push_str("\x1b[0m  ")
+                } else {
+                    out.push_str(logo[r])
+                    out.push_str("  ")
+                }
+            } else {
+                out.push_str("                                          ")
+            }
+            if r < right.len() {
+                out.push_str(right[r])
+            }
+            out.push_str("\n")
+            r = r + 1
+        }
+    }
+
+    try { std.sys.Stdio.write_out(out.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+    0
+}
+
+test "parse_mem_kb parses meminfo line" {
+    assert parse_mem_kb("MemTotal:        7844028 kB") == 7844028
+}

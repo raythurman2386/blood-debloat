@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood drop-in replacement for Linux Mint's `/usr/local/bin/search`.
+//! Replaces `find ... -exec grep ... {} \;` (one fork per file) with a single
+//! in-process directory walker and line matcher.
+namespace mint_search
+
+const USAGE: str = r#"
+Usage:
+
+    To search for something simply use 'search for':
+
+        search for [keyword]
+
+    You can restrict the search to a particular path by adding 'in [path]':
+
+        search for [keyword] in [path]
+
+    The following options are also supported:
+
+        -c | --case-sensitive
+        -s | --show-filenames-only
+
+    Examples:
+
+        search for keyword in ./
+
+        search in ../ for Keyword --case-sensitive
+
+        search -s in ../ for keyword
+"#
+
+struct Config {
+    directory: str,
+    text: str,
+    case_sensitive: bool,
+    filenames_only: bool,
+    show_help: bool,
+    bad_args: bool,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn parse_args(args: Vec<str>) -> Config {
+    let directory = "."
+    let text = ""
+    let case_sensitive = false
+    let filenames_only = false
+    let show_help = false
+    let bad_args = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "for" || a == "-f" || a == "--for" {
+            i = i + 1
+            if i < args.len() {
+                text = args[i].clone()
+            } else {
+                bad_args = true
+            }
+        } else if a == "in" || a == "-i" || a == "--in" {
+            i = i + 1
+            if i < args.len() {
+                directory = args[i].clone()
+            } else {
+                bad_args = true
+            }
+        } else if a == "-h" || a == "--help" {
+            show_help = true
+            return Config { directory, text, case_sensitive, filenames_only, show_help, bad_args: false }
+        } else if a == "-c" || a == "--case-sensitive" {
+            case_sensitive = true
+        } else if a == "-s" || a == "--show-filenames-only" {
+            filenames_only = true
+        } else {
+            bad_args = true
+            return Config { directory, text, case_sensitive, filenames_only, show_help: false, bad_args }
+        }
+        i = i + 1
+    }
+
+    if directory.is_empty() || text.is_empty() {
+        bad_args = true
+    }
+    Config { directory, text, case_sensitive, filenames_only, show_help, bad_args }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn is_likely_binary(data: [u8]) -> bool {
+    let limit = if data.len() < 4096 { data.len() } else { 4096 }
+    let i: u64 = 0
+    while i < limit {
+        if data[i] == 0u8 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn search_file(
+    path: str,
+    needle: str,
+    needle_lower: str,
+    case_sensitive: bool,
+    filenames_only: bool,
+    use_color: bool,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if is_likely_binary(raw.view_of()) {
+        return false
+    }
+    let content = try { std.text.from_utf8(raw)? } catch {
+        std.Malformed { .. } => return false,
+    }
+
+    let lines = content.lines()
+    let matched_any = false
+    let line_num: u64 = 0
+    while line_num < lines.len() {
+        let line = lines[line_num]
+        let hay = if case_sensitive { line.clone() } else { ascii_lower(line) }
+        let pat = if case_sensitive { needle } else { needle_lower }
+        if hay.contains(pat) {
+            matched_any = true
+            if filenames_only {
+                if use_color {
+                    out.push_str("\x1b[94m")
+                    out.push_str(path)
+                    out.push_str("\x1b[0m\n")
+                } else {
+                    out.push_str(path)
+                    out.push_str("\n")
+                }
+                return true
+            } else {
+                if use_color {
+                    out.push_str("\x1b[94m")
+                    out.push_str(path)
+                    out.push_str("\x1b[0m:\x1b[32m")
+                    out.push_u64(line_num + 1)
+                    out.push_str("\x1b[0m:")
+                    push_highlighted_line(mut out, line, hay, pat)
+                    out.push_str("\n")
+                } else {
+                    out.push_str(path)
+                    out.push_str(":")
+                    out.push_u64(line_num + 1)
+                    out.push_str(":")
+                    out.push_str(line)
+                    out.push_str("\n")
+                }
+            }
+        }
+        line_num = line_num + 1
+    }
+    matched_any
+}
+
+priv fn push_highlighted_line(mut out: std.bytes.Bytes, orig: str, hay: str, pat: str) {
+    if pat.is_empty() || orig.len() != hay.len() {
+        out.push_str(orig)
+        return
+    }
+    let pos: u64 = 0
+    while pos < hay.len() {
+        let found: Option<u64> = try { .Some(hay.find_from(pat, pos)?) } catch {
+            std.NotFound => .None,
+        }
+        match found {
+            .Some(idx) => {
+                if idx > pos {
+                    out.push_str(orig[pos..idx])
+                }
+                out.push_str("\x1b[1;31m")
+                out.push_str(orig[idx..(idx + pat.len())])
+                out.push_str("\x1b[0m")
+                pos = idx + pat.len()
+            }
+            .None => {
+                out.push_str(orig[pos..orig.len()])
+                pos = hay.len()
+            }
+        }
+    }
+}
+
+priv fn walk_and_search(
+    root: str,
+    needle: str,
+    needle_lower: str,
+    case_sensitive: bool,
+    filenames_only: bool,
+    use_color: bool,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } {
+    let stack: Vec<str> = [root.clone()]
+    let any_match = false
+
+    while !stack.is_empty() {
+        let cur = try { stack.pop()? } catch {
+            std.NotFound => break,
+        }
+        let entries = try { std.sys.Fs.list(cur)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let i: u64 = 0
+        while i < entries.len() {
+            let e = entries[i]
+            let full = if cur == "." {
+                "./${e.name}"
+            } else if cur.ends_with("/") {
+                "${cur}${e.name}"
+            } else {
+                "${cur}/${e.name}"
+            }
+            match e.kind {
+                std.sys.FileKind.Dir => {
+                    stack.push(move full)
+                }
+                std.sys.FileKind.File => {
+                    if search_file(full, needle, needle_lower, case_sensitive, filenames_only, use_color, mut out) {
+                        any_match = true
+                    }
+                }
+                _ => {}
+            }
+            i = i + 1
+        }
+    }
+    any_match
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let cfg = parse_args(args)
+    if cfg.show_help {
+        write_out(USAGE)
+        return 0
+    }
+    if cfg.bad_args {
+        write_out(USAGE)
+        return 1
+    }
+
+    let use_color = std.sys.Stdio.is_tty(1)
+    let needle_lower = ascii_lower(cfg.text)
+    let out = std.bytes.Bytes.with_capacity(4096)
+
+    // Handle single file target as well as directory
+    let is_single_file = try {
+        let st = std.sys.Fs.stat(cfg.directory)?
+        st.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+
+    let matched = if is_single_file {
+        search_file(cfg.directory, cfg.text, needle_lower, cfg.case_sensitive, cfg.filenames_only, use_color, mut out)
+    } else {
+        walk_and_search(cfg.directory, cfg.text, needle_lower, cfg.case_sensitive, cfg.filenames_only, use_color, mut out)
+    }
+
+    if !out.is_empty() {
+        try { std.sys.Stdio.write_out(out.view_of())? } catch {
+            std.sys.IoError { .. } => {}
+        }
+    }
+    if matched { 0 } else { 1 }
+}
+
+test "parse_args handles mint search syntax" {
+    let cfg = parse_args(["for", "hello", "in", "/tmp", "-c", "-s"])
+    assert !cfg.bad_args
+    assert cfg.text == "hello"
+    assert cfg.directory == "/tmp"
+    assert cfg.case_sensitive
+    assert cfg.filenames_only
+}
+
+test "parse_args handles reversed order" {
+    let cfg = parse_args(["-s", "in", "../", "for", "Keyword"])
+    assert !cfg.bad_args
+    assert cfg.text == "Keyword"
+    assert cfg.directory == "../"
+    assert !cfg.case_sensitive
+    assert cfg.filenames_only
+}

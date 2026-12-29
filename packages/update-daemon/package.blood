@@ -1,0 +1,7 @@
+Package {
+    name: "update_daemon"
+    version: "0.1.0"
+    src: "src"
+    entry: "update_daemon.main"
+    caps: [.Fs, .Stdio, .Env, .Process, .Clock]
+}
