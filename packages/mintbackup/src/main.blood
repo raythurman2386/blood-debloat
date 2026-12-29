@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood drop-in replacement for Linux Mint's `mintbackup` (912 lines of Python/GTK).
+//! Supports backing up & restoring home directories (with smart exclusions) and
+//! installed APT/Flatpak package lists.
+namespace mintbackup
+
+const VERSION: str = "0.1.0 (blood-debloat)"
+
+const USAGE: str = r#"mintbackup - lightweight pure-Blood Backup Tool (replaces Python mintbackup)
+
+Usage:
+  mintbackup backup-packages [-o FILE]             Export manually installed packages (default: ./mint-packages.list)
+  mintbackup restore-packages <FILE> [--dry-run]   Install packages from an exported list
+  mintbackup backup-home [-o ARCHIVE] [--dry-run]  Archive $HOME to .tar.gz (excludes caches/build dirs)
+  mintbackup restore-home <ARCHIVE> [-d DIR]       Extract a home backup archive
+  mintbackup --version | --help
+"#
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn env_or(key: str, fb: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => if v.is_empty() { fb.clone() } else { v },
+        .None => fb.clone(),
+    }
+}
+
+priv fn run_passthrough(argv: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if argv.is_empty() { return 1 }
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, sopts)? } catch {
+        std.sys.IoError { .. } => return 127,
+    }
+    let st = try { std.sys.IoChild.wait(move child)? } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    match st {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => 128u8 + number,
+        std.sys.Exit.Unknown => 1,
+    }
+}
+
+priv fn backup_packages(out_path: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("apt-mark")
+    cmd.args = ["showmanual"]
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("mintbackup: failed to run apt-mark showmanual")
+            return 1
+        }
+    }
+    let pkgs: Vec<str> = []
+    for raw in out.stdout.lines() {
+        let p = raw.trim()
+        if !p.is_empty() {
+            pkgs.push(move p)
+        }
+    }
+    pkgs.sort()
+
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    buf.push_str("# mintbackup (blood-debloat) manually installed APT packages\n")
+    for p in pkgs {
+        buf.push_str(p)
+        buf.push_str("\n")
+    }
+    let txt = try { buf.to_str()? } catch {
+        std.Malformed { .. } => return 1,
+    }
+    try { std.sys.write_text(out_path, txt)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("mintbackup: failed to write '$out_path'")
+            return 1
+        }
+    }
+    write_out("Exported ${pkgs.len()} manually installed packages to $out_path\n")
+    0
+}
+
+priv fn parse_package_list(txt: str) -> Vec<str> {
+    let pkgs: Vec<str> = []
+    for raw in txt.lines() {
+        let line = raw.trim()
+        if !line.is_empty() && !line.starts_with("#") {
+            let parts = line.split("\t")
+            if !parts.is_empty() && !parts[0].trim().is_empty() {
+                pkgs.push(parts[0].trim())
+            }
+        }
+    }
+    pkgs
+}
+
+priv fn restore_packages(list_path: str, dry_run: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let txt = try { std.sys.Fs.read_text(list_path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("mintbackup: cannot read '$list_path'")
+            return 1
+        }
+        std.Malformed { .. } => return 1,
+    }
+    let pkgs = parse_package_list(txt)
+    if pkgs.is_empty() {
+        write_out("No packages found in $list_path\n")
+        return 0
+    }
+    if dry_run {
+        write_out("Would install ${pkgs.len()} packages via: sudo apt-get install ${std.text.join(pkgs, " ")}\n")
+        return 0
+    }
+    let argv: Vec<str> = ["sudo", "apt-get", "install"]
+    for p in pkgs { argv.push(p.clone()) }
+    run_passthrough(argv)
+}
+
+priv fn default_excludes() -> Vec<str> {
+    [
+        ".cache",
+        ".local/share/Trash",
+        ".local/share/flatpak",
+        ".blood",
+        ".cargo/registry",
+        ".rustup",
+        "node_modules",
+        "target",
+    ]
+}
+
+priv fn backup_home(archive_path: str, dry_run: bool) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let home = env_or("HOME", "/tmp")
+    let argv: Vec<str> = ["tar", "-czf", archive_path.clone()]
+    for ex in default_excludes() {
+        argv.push("--exclude=$ex")
+    }
+    argv.push("-C")
+    argv.push(home.clone())
+    argv.push(".")
+
+    if dry_run {
+        write_out("Dry run: ${std.text.join(argv, " ")}\n")
+        return 0
+    }
+    write_out("Creating home backup archive at $archive_path ...\n")
+    let rc = run_passthrough(argv)
+    if rc == 0 {
+        write_out("Backup complete: $archive_path\n")
+    }
+    rc
+}
+
+priv fn restore_home(archive_path: str, dest_dir: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    write_out("Restoring $archive_path into $dest_dir ...\n")
+    run_passthrough(["tar", "-xzf", archive_path.clone(), "-C", dest_dir.clone()])
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if args.is_empty() {
+        write_out(USAGE)
+        return 0
+    }
+    let cmd = args[0]
+    if cmd == "--help" || cmd == "-h" {
+        write_out(USAGE)
+        return 0
+    }
+    if cmd == "--version" || cmd == "-v" {
+        write_out("mintbackup $VERSION\n")
+        return 0
+    }
+
+    let out_file = ""
+    let dest_dir = env_or("HOME", ".")
+    let dry_run = false
+    let pos_arg = ""
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-o" || a == "--output" {
+            i = i + 1
+            if i < args.len() { out_file = args[i].clone() }
+        } else if a == "-d" || a == "--dest" {
+            i = i + 1
+            if i < args.len() { dest_dir = args[i].clone() }
+        } else if a == "--dry-run" {
+            dry_run = true
+        } else if pos_arg.is_empty() {
+            pos_arg = a.clone()
+        }
+        i = i + 1
+    }
+
+    if cmd == "backup-packages" {
+        let path = if out_file.is_empty() { "mint-packages.list" } else { out_file }
+        return backup_packages(path)
+    }
+    if cmd == "restore-packages" {
+        if pos_arg.is_empty() {
+            std.sys.Stdio.eprintln("mintbackup: restore-packages requires a file path")
+            return 1
+        }
+        return restore_packages(pos_arg, dry_run)
+    }
+    if cmd == "backup-home" {
+        let ts: u64 = (std.time.wall_ns() / 1_000_000_000).to_u64()
+        let path = if out_file.is_empty() { "mint-home-backup-$ts.tar.gz" } else { out_file }
+        return backup_home(path, dry_run)
+    }
+    if cmd == "restore-home" {
+        if pos_arg.is_empty() {
+            std.sys.Stdio.eprintln("mintbackup: restore-home requires an archive path")
+            return 1
+        }
+        return restore_home(pos_arg, dest_dir)
+    }
+
+    write_out(USAGE)
+    1
+}
+
+test "parse_package_list ignores comments and blank lines" {
+    let sample = "# header\n\nbash\ncurl\tinstall\n"
+    let pkgs = parse_package_list(sample)
+    assert pkgs.len() == 2
+    assert pkgs[0] == "bash"
+    assert pkgs[1] == "curl"
+}

@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood drop-in replacement for Linux Mint's `mintstick` (USB Image Writer & Formatter).
+//! Reads `/sys/block/*/removable` directly so only removable USB drives can be targeted,
+//! hard-refusing internal system disks.
+namespace mintstick
+
+const VERSION: str = "0.1.0 (blood-debloat)"
+
+const USAGE: str = r#"mintstick - lightweight pure-Blood USB Image Writer & Formatter
+
+Usage:
+  mintstick [--list]                                           List removable USB drives
+  mintstick -m iso -i <image.iso> -o /dev/sdX [--dry-run]      Write an ISO/IMG to a removable USB drive
+  mintstick -m format -o /dev/sdX [--fs fat32|ext4|exfat] [--label NAME] [--dry-run]
+  mintstick --version | --help
+"#
+
+struct UsbDrive {
+    dev: str,
+    model: str,
+    vendor: str,
+    size_gib: str,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn read_trim(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)?.trim() } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn parse_u64_or(s: str, fb: u64) -> u64 {
+    try { std.num.parse_u64(s.trim())? } catch {
+        std.Malformed { .. } => fb,
+        std.Overflow => fb,
+    }
+}
+
+priv fn fmt_tenth(val: u64, div: u64) -> str {
+    let whole = val / div
+    let frac = ((val % div) * 10) / div
+    "${whole}.${frac}"
+}
+
+priv fn list_removable_drives() -> Vec<UsbDrive> needs { std.sys.Fs } {
+    let out: Vec<UsbDrive> = []
+    let entries = try { std.sys.Fs.list("/sys/block")? } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for e in entries {
+        if e.name.starts_with("loop") || e.name.starts_with("ram") || e.name.starts_with("dm-") || e.name.starts_with("sr") {
+            continue
+        }
+        let rem = read_trim("/sys/block/${e.name}/removable")
+        if rem != "1" {
+            continue
+        }
+        let sectors = parse_u64_or(read_trim("/sys/block/${e.name}/size"), 0)
+        if sectors == 0 {
+            continue
+        }
+        let vendor = read_trim("/sys/block/${e.name}/device/vendor")
+        let model = read_trim("/sys/block/${e.name}/device/model")
+        let size_gib = "${fmt_tenth(sectors, 2_097_152)} GiB"
+        out.push(UsbDrive {
+            dev: "/dev/${e.name}",
+            model,
+            vendor,
+            size_gib,
+        })
+    }
+    out
+}
+
+priv fn dev_basename(dev: str) -> str {
+    if dev.starts_with("/dev/") {
+        dev[5..dev.len()].clone()
+    } else {
+        dev.clone()
+    }
+}
+
+priv fn is_removable_target(dev: str) -> bool needs { std.sys.Fs } {
+    let base = dev_basename(dev)
+    if base.is_empty() || base.contains("/") {
+        return false
+    }
+    read_trim("/sys/block/$base/removable") == "1"
+}
+
+priv fn run_passthrough(argv: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if argv.is_empty() { return 1 }
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, sopts)? } catch {
+        std.sys.IoError { .. } => return 127,
+    }
+    let st = try { std.sys.IoChild.wait(move child)? } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    match st {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => 128u8 + number,
+        std.sys.Exit.Unknown => 1,
+    }
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let mode = "list"
+    let iso_path = ""
+    let target_dev = ""
+    let fs_type = "fat32"
+    let label = "MINTUSB"
+    let dry_run = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            write_out(USAGE)
+            return 0
+        } else if a == "--version" || a == "-v" {
+            write_out("mintstick $VERSION\n")
+            return 0
+        } else if a == "--list" || a == "-l" {
+            mode = "list"
+        } else if a == "-m" || a == "--mode" {
+            i = i + 1
+            if i < args.len() { mode = args[i].clone() }
+        } else if a == "-i" || a == "--iso" {
+            i = i + 1
+            if i < args.len() { iso_path = args[i].clone() }
+        } else if a == "-o" || a == "--out" || a == "--device" {
+            i = i + 1
+            if i < args.len() { target_dev = args[i].clone() }
+        } else if a == "--fs" {
+            i = i + 1
+            if i < args.len() { fs_type = args[i].clone() }
+        } else if a == "--label" {
+            i = i + 1
+            if i < args.len() { label = args[i].clone() }
+        } else if a == "--dry-run" {
+            dry_run = true
+        }
+        i = i + 1
+    }
+
+    if mode == "list" {
+        let drives = list_removable_drives()
+        if drives.is_empty() {
+            write_out("No removable USB drives detected.\n")
+            return 0
+        }
+        write_out("Removable USB drives:\n")
+        for d in drives {
+            write_out("  ${d.dev}\t${d.size_gib}\t${d.vendor} ${d.model}\n")
+        }
+        return 0
+    }
+
+    if target_dev.is_empty() {
+        std.sys.Stdio.eprintln("mintstick: missing target device (-o /dev/sdX)")
+        return 1
+    }
+    if !is_removable_target(target_dev) {
+        std.sys.Stdio.eprintln("mintstick: REFUSED '$target_dev' — not a removable USB block device!")
+        return 2
+    }
+
+    if mode == "iso" {
+        if iso_path.is_empty() {
+            std.sys.Stdio.eprintln("mintstick: missing ISO path (-i file.iso)")
+            return 1
+        }
+        let exists = try { std.sys.Fs.exists(iso_path)? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists {
+            std.sys.Stdio.eprintln("mintstick: ISO file not found: $iso_path")
+            return 1
+        }
+        let argv: Vec<str> = [
+            "sudo", "dd", "if=$iso_path", "of=$target_dev",
+            "bs=4M", "status=progress", "oflag=sync",
+        ]
+        if dry_run {
+            write_out("Dry run: ${std.text.join(argv, " ")}\n")
+            return 0
+        }
+        return run_passthrough(argv)
+    }
+
+    if mode == "format" {
+        let argv: Vec<str> = if fs_type == "fat32" {
+            ["sudo", "mkfs.vfat", "-F", "32", "-n", label, target_dev]
+        } else if fs_type == "ext4" {
+            ["sudo", "mkfs.ext4", "-F", "-L", label, target_dev]
+        } else if fs_type == "exfat" {
+            ["sudo", "mkfs.exfat", "-n", label, target_dev]
+        } else {
+            std.sys.Stdio.eprintln("mintstick: unsupported filesystem '$fs_type' (use fat32, ext4, or exfat)")
+            return 1
+        }
+        if dry_run {
+            write_out("Dry run: ${std.text.join(argv, " ")}\n")
+            return 0
+        }
+        return run_passthrough(argv)
+    }
+
+    write_out(USAGE)
+    1
+}
+
+test "dev_basename strips /dev/ prefix" {
+    assert dev_basename("/dev/sdb") == "sdb"
+    assert dev_basename("sdc") == "sdc"
+}

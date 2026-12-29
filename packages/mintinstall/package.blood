@@ -1,0 +1,7 @@
+Package {
+    name: "mintinstall"
+    version: "0.1.0"
+    src: "src"
+    entry: "mintinstall.main"
+    caps: [.Fs, .Stdio, .Env, .Process]
+}

@@ -5,5 +5,12 @@ Workspace {
         "packages/search",
         "packages/apt",
         "packages/update-daemon",
+        "packages/mintupdate-cli",
+        "packages/inxi",
+        "packages/mintreport",
+        "packages/mintbackup",
+        "packages/mintstick",
+        "packages/mintinstall",
+        "packages/sticky",
     ]
 }

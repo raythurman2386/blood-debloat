@@ -1,0 +1,7 @@
+[Unit]
+Description=Lightweight Blood System Report checker (replaces mintreport-tray)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/mintreport --check
+Nice=10

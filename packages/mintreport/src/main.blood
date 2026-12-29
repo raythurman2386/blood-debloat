@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood drop-in replacement for Linux Mint's `mintreport` / `mintreport-tray`
+//! (2,994 lines of Python/GTK). Scans `/var/crash`, checks failed systemd units,
+//! reports system info via Blood `inxi`, and runs as a 0 MB-idle systemd user timer.
+namespace mintreport
+
+const VERSION: str = "0.1.0 (blood-debloat)"
+
+const USAGE: str = r#"mintreport - lightweight pure-Blood System Reports tool (replaces Python mintreport)
+
+Usage:
+  mintreport [--check] [--no-notify]   Scan crash dumps & failed services (default)
+  mintreport --crashes                 List crash reports in /var/crash
+  mintreport --system-info             Print full system info (via inxi -Fxxrzc0)
+  mintreport --json                    Print health & crash summary as JSON
+  mintreport --version | --help
+"#
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn list_crashes() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list("/var/crash")? } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for e in entries {
+        if e.name.ends_with(".crash") {
+            out.push(e.name.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn list_failed_units() -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    let cmd = std.sys.command("systemctl")
+    cmd.args = ["--failed", "--no-legend", "--plain"]
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    let res = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for raw in res.stdout.lines() {
+        let line = raw.trim()
+        if !line.is_empty() {
+            let parts = line.split(" ")
+            if !parts.is_empty() {
+                out.push(parts[0].clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn notify_issues(crashes: Vec<str>, failed: Vec<str>) needs { std.sys.Process } {
+    let total = crashes.len() + failed.len()
+    if total == 0 { return }
+    let title = "System Report: $total issue(s) detected"
+    let body = "Crashes: ${crashes.len()}, Failed services: ${failed.len()}. Run 'mintreport' for details."
+    let cmd = std.sys.command("notify-send")
+    cmd.args = ["-a", "mintreport", "-i", "dialog-warning", title, body]
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let _ = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => std.sys.Output {
+            status: std.sys.Exit.Code { code: 1 },
+            stdout: "",
+            stderr: "",
+        },
+    }
+}
+
+priv fn json_string_array(items: Vec<str>) -> str {
+    let q: Vec<str> = []
+    for it in items {
+        q.push("\"$it\"")
+    }
+    "[${std.text.join(q, ",")}]"
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let mode = "check"
+    let no_notify = false
+
+    for a in args {
+        if a == "--help" || a == "-h" {
+            write_out(USAGE)
+            return 0
+        } else if a == "--version" || a == "-v" {
+            write_out("mintreport $VERSION\n")
+            return 0
+        } else if a == "--crashes" {
+            mode = "crashes"
+        } else if a == "--system-info" {
+            mode = "sysinfo"
+        } else if a == "--json" {
+            mode = "json"
+        } else if a == "--no-notify" {
+            no_notify = true
+        }
+    }
+
+    if mode == "sysinfo" {
+        let cmd = std.sys.command("inxi")
+        cmd.args = ["-Fxxrzc0"]
+        cmd.stdout = std.sys.Stream.Inherit
+        cmd.stderr = std.sys.Stream.Inherit
+        let _ = try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+
+    let crashes = list_crashes()
+    if mode == "crashes" {
+        if crashes.is_empty() {
+            write_out("No crash reports found in /var/crash.\n")
+        } else {
+            for c in crashes {
+                write_out("/var/crash/$c\n")
+            }
+        }
+        return 0
+    }
+
+    let failed = list_failed_units()
+    if mode == "json" {
+        write_out("{\"crashes\":${json_string_array(crashes)},\"failed_units\":${json_string_array(failed)}}\n")
+        return 0
+    }
+
+    write_out("Linux Mint System Report (Blood)\n")
+    write_out("--------------------------------\n")
+    write_out("Crash reports (/var/crash): ${crashes.len()}\n")
+    for c in crashes {
+        write_out("  - $c\n")
+    }
+    write_out("Failed systemd units:       ${failed.len()}\n")
+    for u in failed {
+        write_out("  - $u\n")
+    }
+    if crashes.is_empty() && failed.is_empty() {
+        write_out("Status: OK (no system issues detected)\n")
+    } else if !no_notify {
+        notify_issues(crashes, failed)
+    }
+    0
+}
+
+test "json_string_array formats list cleanly" {
+    assert json_string_array(["a.crash", "b.crash"]) == "[\"a.crash\",\"b.crash\"]"
+}

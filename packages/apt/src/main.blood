@@ -291,14 +291,8 @@ priv fn build_command(
         out.push("apt-cache")
         out.push(cmd)
     } else if cmd == "changelog" {
-        if has_mint_changelog {
-            out.push("/usr/lib/python3/dist-packages/mintcommon/apt_changelog.py")
-        } else {
-            out.push("aptitude")
-            out.push("changelog")
-        }
-    } else if cmd == "recommends" {
-        out.push("/usr/lib/linuxmint/mintsystem/mint-apt-recommends.py")
+        out.push("apt-get")
+        out.push("changelog")
     } else if str_in(cmd, aptmark_cmds) {
         out.push("apt-mark")
         out.push(cmd)
@@ -319,8 +313,6 @@ priv fn build_command(
         out.push("-i")
     } else if cmd == "build" {
         out.push("dpkg-buildpackage")
-    } else if cmd == "download" {
-        out.push("/usr/lib/linuxmint/mintsystem/mint-apt-download.py")
     } else if cmd == "add-repository" {
         out.push("add-apt-repository")
     } else if cmd == "search" {
@@ -398,6 +390,24 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
 
     argcommand = resolve_alias(argcommand)
 
+    // Native Blood implementation of `apt recommends <pkg>` (replaces mint-apt-recommends.py)
+    if argcommand == "recommends" && !show_help {
+        if argoptions.len() != 1 {
+            write_out("Usage:  apt recommends [package]\n")
+            return 1
+        }
+        return run_native_recommends(argoptions[0])
+    }
+
+    // Native Blood implementation of `apt download <pkg>` (replaces mint-apt-download.py)
+    if argcommand == "download" && !show_help {
+        if argoptions.len() != 1 {
+            write_out("Usage: apt download [package]\n")
+            return 1
+        }
+        return run_native_download(argoptions[0])
+    }
+
     // Special case: `apt version <pkg>`
     if argcommand == "version" && !show_help {
         let cmd = std.sys.command("dpkg-query")
@@ -436,6 +446,14 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
                 let v: Vec<str> = ["dpkg-query", "-f", "$${Version}", "-W"]
                 for o in argoptions { v.push(o.clone()) }
                 v
+            } else if argcommand == "recommends" && show_help {
+                let v: Vec<str> = ["apt", "recommends"]
+                for o in argoptions { v.push(o.clone()) }
+                v
+            } else if argcommand == "download" && show_help {
+                let v: Vec<str> = ["/usr/bin/apt", "download"]
+                for o in argoptions { v.push(o.clone()) }
+                v
             } else {
                 write_out(USAGE)
                 return 1
@@ -466,6 +484,120 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     } else {
         run_passthrough(cmd_argv)
     }
+}
+
+priv fn load_installed_packages() -> Set<str> needs { std.sys.Fs } {
+    let installed = Set.new<str>()
+    let txt = try { std.sys.Fs.read_text("/var/lib/dpkg/status")? } catch {
+        std.sys.IoError { .. } => return installed,
+        std.Malformed { .. } => return installed,
+    }
+    let cur_pkg = ""
+    for line in txt.lines() {
+        if line.starts_with("Package: ") {
+            cur_pkg = line[9..line.len()].trim()
+        } else if line == "Status: install ok installed" && !cur_pkg.is_empty() {
+            let _ = installed.insert(cur_pkg.clone())
+        } else if line.is_empty() {
+            cur_pkg = ""
+        }
+    }
+    installed
+}
+
+priv fn run_native_recommends(pkg: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("apt-cache")
+    cmd.args = ["depends", "--no-pre-depends", "--no-depends", "--no-suggests", "--no-conflicts", "--no-breaks", "--no-replaces", "--no-enhances", pkg.clone()]
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    if out.stdout.trim().is_empty() {
+        write_out("Error: package $pkg not found in APT cache!\n")
+        return 1
+    }
+    let installed = load_installed_packages()
+    let missing: Vec<str> = []
+    let seen = Set.new<str>()
+    for raw in out.stdout.lines() {
+        let line = raw.trim()
+        if line.starts_with("Recommends:") {
+            let name = line[11..line.len()].trim().replace("<", "").replace(">", "")
+            if !name.is_empty() && !installed.contains(name) && !seen.contains(name) {
+                let _ = seen.insert(name.clone())
+                missing.push(move name)
+            }
+        }
+    }
+    missing.sort()
+    write_out("\n")
+    if !missing.is_empty() {
+        write_out("The following missing recommended packages were found for $pkg:\n\n")
+        for m in missing {
+            write_out("    $m\n")
+        }
+        write_out("\nYou can install them by typing the following command:\n\n")
+        write_out("    apt install --install-recommends ${std.text.join(missing, " ")}\n\n")
+    } else {
+        write_out("No missing recommended packages were found for $pkg\n\n")
+    }
+    0
+}
+
+priv fn run_native_download(pkg: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let installed = load_installed_packages()
+    if installed.contains(pkg) {
+        let rc = run_passthrough(["/usr/bin/apt", "download", pkg.clone()])
+        if rc == 0 {
+            write_out("\nThe package $pkg is already installed. Its deb file was downloaded in the current directory.\n")
+        }
+        return rc
+    }
+    // Offline bundle for uninstalled package
+    let sim = std.sys.command("apt-get")
+    sim.args = ["install", "--dry-run", "-o", "Debug::NoLocking=true", pkg.clone()]
+    sim.stdout = std.sys.Stream.Capture
+    sim.stderr = std.sys.Stream.Inherit
+    let out = try { std.sys.Process.run_status(sim)? } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    let to_dl: Vec<str> = []
+    for line in out.stdout.lines() {
+        if line.starts_with("Inst ") {
+            let parts = line.split(" ")
+            if parts.len() >= 2 {
+                to_dl.push(parts[1].clone())
+            }
+        }
+    }
+    if to_dl.is_empty() {
+        write_out("Error: package $pkg not found in APT cache!\n")
+        return 1
+    }
+    try { std.sys.Fs.make_dir_all(pkg)? } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    let dl = std.sys.command("apt-get")
+    let dargs: Vec<str> = ["download"]
+    for p in to_dl { dargs.push(p.clone()) }
+    dl.args = dargs
+    dl.cwd = pkg.clone()
+    dl.stdout = std.sys.Stream.Inherit
+    dl.stderr = std.sys.Stream.Inherit
+    let _ = try { std.sys.Process.run_status(dl)? } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    let tar = std.sys.command("tar")
+    tar.args = ["-czf", "${pkg}.tar.gz", pkg.clone()]
+    let _ = try { std.sys.Process.run_status(tar)? } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    try { std.sys.Fs.remove_tree(pkg)? } catch {
+        std.sys.IoError { .. } => {}
+    }
+    write_out("\nThe packages were downloaded into ${pkg}.tar.gz.\n")
+    0
 }
 
 test "aliases and sudo detection match Linux Mint apt" {

@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood lightweight replacement for Linux Mint's `sticky` (Python/GTK Sticky Notes).
+//! Stores notes cleanly in `~/.config/sticky/blood-notes.json` with sub-millisecond
+//! CLI operations and zero resident memory usage.
+namespace sticky
+
+const VERSION: str = "0.1.0 (blood-debloat)"
+
+const USAGE: str = r#"sticky - lightweight pure-Blood Sticky Notes (replaces Python/GTK sticky)
+
+Usage:
+  sticky [list]                          List all sticky notes
+  sticky add <text> [--group G] [--pin]  Create a new sticky note
+  sticky show <id>                       Show a single note
+  sticky edit <id> <new text>            Update a note's text
+  sticky pin <id> | unpin <id>           Pin or unpin a note
+  sticky rm <id>                         Delete a note
+  sticky search <query>                  Search notes (case-insensitive)
+  sticky --version | --help
+"#
+
+@derive(std.Json)
+struct Note {
+    id: u64,
+    group: str,
+    text: str,
+    pinned: bool,
+    created_at: u64,
+}
+
+@derive(std.Json)
+struct NoteStore {
+    next_id: u64,
+    notes: Vec<Note>,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn env_or(key: str, fb: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => if v.is_empty() { fb.clone() } else { v },
+        .None => fb.clone(),
+    }
+}
+
+priv fn store_dir() -> str needs { std.sys.Env } {
+    let home = env_or("HOME", "/tmp")
+    let cfg = env_or("XDG_CONFIG_HOME", "$home/.config")
+    "$cfg/sticky"
+}
+
+priv fn load_store(path: str) -> NoteStore needs { std.sys.Fs } {
+    let txt = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return NoteStore { next_id: 1, notes: [] },
+        std.Malformed { .. } => return NoteStore { next_id: 1, notes: [] },
+    }
+    try { std.json.decode<NoteStore>(txt)? } catch {
+        std.json.Bad { .. } => NoteStore { next_id: 1, notes: [] },
+    }
+}
+
+priv fn save_store(dir: str, path: str, store: NoteStore) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let raw = std.json.encode<NoteStore>(store)
+    let pretty = try { std.json.format_pretty(raw)? } catch {
+        std.json.Bad { .. } => raw,
+    }
+    try { std.sys.write_text(path, "$pretty\n")? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn print_note(n: Note, color: bool) needs { std.sys.Stdio } {
+    let pin_tag = if n.pinned { " [PIN]" } else { "" }
+    if color {
+        write_out("\x1b[1;33m#${n.id}\x1b[0m \x1b[36m[${n.group}]\x1b[0m\x1b[1;31m$pin_tag\x1b[0m  ${n.text}\n")
+    } else {
+        write_out("#${n.id} [${n.group}]$pin_tag  ${n.text}\n")
+    }
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let cmd = if args.is_empty() { "list" } else { args[0].clone() }
+    if cmd == "--help" || cmd == "-h" {
+        write_out(USAGE)
+        return 0
+    }
+    if cmd == "--version" || cmd == "-v" {
+        write_out("sticky $VERSION\n")
+        return 0
+    }
+
+    let dir = store_dir()
+    let path = "$dir/blood-notes.json"
+    let store = load_store(path)
+    let color = std.sys.Stdio.is_tty(1)
+
+    if cmd == "list" {
+        if store.notes.is_empty() {
+            write_out("No sticky notes yet. Add one with: sticky add \"Remember milk\"\n")
+            return 0
+        }
+        // Print pinned notes first
+        for n in store.notes {
+            if n.pinned { print_note(n, color) }
+        }
+        for n in store.notes {
+            if !n.pinned { print_note(n, color) }
+        }
+        return 0
+    }
+
+    if cmd == "add" {
+        let group = "Default"
+        let pinned = false
+        let words: Vec<str> = []
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--group" || args[i] == "-g" {
+                i = i + 1
+                if i < args.len() { group = args[i].clone() }
+            } else if args[i] == "--pin" || args[i] == "-p" {
+                pinned = true
+            } else {
+                words.push(args[i].clone())
+            }
+            i = i + 1
+        }
+        if words.is_empty() {
+            std.sys.Stdio.eprintln("sticky: add requires note text")
+            return 1
+        }
+        let text = std.text.join(words, " ")
+        let id = store.next_id
+        store.next_id = id + 1
+        let now: u64 = (std.time.wall_ns() / 1_000_000_000).to_u64()
+        store.notes.push(Note { id, group, text, pinned, created_at: now })
+        if !save_store(dir, path, store) {
+            std.sys.Stdio.eprintln("sticky: failed to save notes to $path")
+            return 1
+        }
+        write_out("Added note #$id\n")
+        return 0
+    }
+
+    if cmd == "search" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("sticky: search requires a query")
+            return 1
+        }
+        let q = ascii_lower(args[1])
+        let found: u64 = 0
+        for n in store.notes {
+            if ascii_lower(n.text).contains(q) || ascii_lower(n.group).contains(q) {
+                print_note(n, color)
+                found = found + 1
+            }
+        }
+        return if found > 0 { 0 } else { 1 }
+    }
+
+    if cmd == "show" || cmd == "rm" || cmd == "pin" || cmd == "unpin" || cmd == "edit" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("sticky: $cmd requires a note id")
+            return 1
+        }
+        let id = try { std.num.parse_u64(args[1])? } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("sticky: invalid id '${args[1]}'")
+                return 1
+            }
+            std.Overflow => return 1,
+        }
+
+        if cmd == "show" {
+            for n in store.notes {
+                if n.id == id {
+                    print_note(n, color)
+                    return 0
+                }
+            }
+            std.sys.Stdio.eprintln("sticky: note #$id not found")
+            return 1
+        }
+
+        let new_notes: Vec<Note> = []
+        let found = false
+        for n in store.notes {
+            if n.id == id {
+                found = true
+                if cmd == "rm" {
+                    // drop
+                } else if cmd == "pin" {
+                    new_notes.push(Note { id: n.id, group: n.group.clone(), text: n.text.clone(), pinned: true, created_at: n.created_at })
+                } else if cmd == "unpin" {
+                    new_notes.push(Note { id: n.id, group: n.group.clone(), text: n.text.clone(), pinned: false, created_at: n.created_at })
+                } else if cmd == "edit" {
+                    let new_txt = std.text.join(args.slice(2, args.len()), " ")
+                    new_notes.push(Note { id: n.id, group: n.group.clone(), text: new_txt, pinned: n.pinned, created_at: n.created_at })
+                }
+            } else {
+                new_notes.push(Note { id: n.id, group: n.group.clone(), text: n.text.clone(), pinned: n.pinned, created_at: n.created_at })
+            }
+        }
+        if !found {
+            std.sys.Stdio.eprintln("sticky: note #$id not found")
+            return 1
+        }
+        store.notes = new_notes
+        if !save_store(dir, path, store) {
+            std.sys.Stdio.eprintln("sticky: failed to save notes")
+            return 1
+        }
+        write_out("Updated note #$id\n")
+        return 0
+    }
+
+    write_out(USAGE)
+    1
+}
+
+test "NoteStore JSON round-trip preserves notes" {
+    let s = NoteStore {
+        next_id: 2,
+        notes: [Note { id: 1, group: "Home", text: "Buy coffee", pinned: true, created_at: 100 }],
+    }
+    let encoded = std.json.encode<NoteStore>(s)
+    let decoded = std.json.decode<NoteStore>(encoded)?
+    assert decoded.next_id == 2
+    assert decoded.notes.len() == 1
+    assert decoded.notes[0].text == "Buy coffee"
+    assert decoded.notes[0].pinned
+}

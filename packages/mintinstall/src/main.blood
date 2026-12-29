@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood ultra-fast Software Manager CLI replacing Linux Mint's `mintinstall`
+//! (4,241 lines of Python/GTK). Reads `/var/lib/dpkg/status` and `/var/lib/apt/lists/*_Packages`
+//! directly in-process for instant package search, info, and category browsing.
+namespace mintinstall
+
+const VERSION: str = "0.1.0 (blood-debloat)"
+
+const USAGE: str = r#"mintinstall - fast pure-Blood Software Manager (replaces Python mintinstall)
+
+Usage:
+  mintinstall search <query> [--limit N]   Search APT packages directly from cache
+  mintinstall info <package>               Show package metadata & install status
+  mintinstall installed [--limit N]        List installed packages
+  mintinstall categories                   Count available packages by section
+  mintinstall install <pkg...>             Install package(s) via apt
+  mintinstall remove <pkg...>              Remove package(s) via apt
+  mintinstall --version | --help
+"#
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn load_installed() -> Map<str, str> needs { std.sys.Fs } {
+    let m = Map.new<str, str>()
+    let txt = try { std.sys.Fs.read_text("/var/lib/dpkg/status")? } catch {
+        std.sys.IoError { .. } => return m,
+        std.Malformed { .. } => return m,
+    }
+    let pkg = ""
+    let ver = ""
+    let ok = false
+    for line in txt.lines() {
+        if line.is_empty() {
+            if ok && !pkg.is_empty() {
+                m.insert(pkg.clone(), ver.clone())
+            }
+            pkg = ""
+            ver = ""
+            ok = false
+        } else if line.starts_with("Package: ") {
+            pkg = line[9..line.len()].trim()
+        } else if line.starts_with("Version: ") {
+            ver = line[9..line.len()].trim()
+        } else if line == "Status: install ok installed" {
+            ok = true
+        }
+    }
+    if ok && !pkg.is_empty() {
+        m.insert(pkg, ver)
+    }
+    m
+}
+
+priv fn package_list_files() -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let entries = try { std.sys.Fs.list("/var/lib/apt/lists")? } catch {
+        std.sys.IoError { .. } => return files,
+    }
+    for e in entries {
+        if e.name.ends_with("_Packages") {
+            files.push("/var/lib/apt/lists/${e.name}")
+        }
+    }
+    files
+}
+
+priv fn cmd_search(query: str, limit: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let q = ascii_lower(query)
+    let installed = load_installed()
+    let seen = Set.new<str>()
+    let color = std.sys.Stdio.is_tty(1)
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let shown: u64 = 0
+
+    for fp in package_list_files() {
+        if shown >= limit { break }
+        let txt = try { std.sys.Fs.read_text(fp)? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let pkg = ""
+        let ver = ""
+        let desc = ""
+        for line in txt.lines() {
+            if line.is_empty() {
+                if !pkg.is_empty() && !seen.contains(pkg) {
+                    let match_name = ascii_lower(pkg).contains(q)
+                    let match_desc = !match_name && ascii_lower(desc).contains(q)
+                    if match_name || match_desc {
+                        let _ = seen.insert(pkg.clone())
+                        let tag = if installed.contains(pkg) { " [installed]" } else { "" }
+                        if color {
+                            out.push_str("\x1b[1;32m")
+                            out.push_str(pkg)
+                            out.push_str("\x1b[0m ")
+                            out.push_str(ver)
+                            if !tag.is_empty() {
+                                out.push_str("\x1b[36m")
+                                out.push_str(tag)
+                                out.push_str("\x1b[0m")
+                            }
+                            out.push_str("\n  ")
+                            out.push_str(desc)
+                            out.push_str("\n")
+                        } else {
+                            out.push_str(pkg)
+                            out.push_str(" ")
+                            out.push_str(ver)
+                            out.push_str(tag)
+                            out.push_str(" - ")
+                            out.push_str(desc)
+                            out.push_str("\n")
+                        }
+                        shown = shown + 1
+                        if shown >= limit { break }
+                    }
+                }
+                pkg = ""
+                ver = ""
+                desc = ""
+            } else if line.starts_with("Package: ") {
+                pkg = line[9..line.len()].trim()
+            } else if line.starts_with("Version: ") {
+                ver = line[9..line.len()].trim()
+            } else if line.starts_with("Description: ") || line.starts_with("Description-en: ") {
+                let idx_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound => .None }
+                if idx_opt is .Some(idx) {
+                    desc = line[(idx + 1)..line.len()].trim()
+                }
+            }
+        }
+    }
+
+    if shown == 0 {
+        write_out("No packages matching '$query'.\n")
+        return 1
+    }
+    try { std.sys.Stdio.write_out(out.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+    0
+}
+
+priv fn cmd_categories() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let counts = Map.new<str, u64>()
+    let seen = Set.new<str>()
+    for fp in package_list_files() {
+        let txt = try { std.sys.Fs.read_text(fp)? } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let pkg = ""
+        let sec = ""
+        for line in txt.lines() {
+            if line.is_empty() {
+                if !pkg.is_empty() && !sec.is_empty() && !seen.contains(pkg) {
+                    let _ = seen.insert(pkg.clone())
+                    let prev = match counts.lookup(sec) {
+                        .Some(n) => n,
+                        .None => 0u64,
+                    }
+                    counts.insert(sec.clone(), prev + 1)
+                }
+                pkg = ""
+                sec = ""
+            } else if line.starts_with("Package: ") {
+                pkg = line[9..line.len()].trim()
+            } else if line.starts_with("Section: ") {
+                sec = line[9..line.len()].trim()
+            }
+        }
+    }
+    let rows: Vec<str> = []
+    for k in counts.keys_view() {
+        let n = match counts.lookup(k) { .Some(v) => v, .None => 0u64 }
+        rows.push("$k: $n")
+    }
+    rows.sort()
+    write_out("Available APT categories (${seen.len()} unique packages):\n")
+    for r in rows {
+        write_out("  $r\n")
+    }
+    0
+}
+
+priv fn cmd_installed(limit: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let installed = load_installed()
+    let rows: Vec<str> = []
+    for k in installed.keys_view() {
+        let v = match installed.lookup(k) { .Some(s) => s, .None => "" }
+        rows.push("$k\t$v")
+    }
+    rows.sort()
+    let n: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(4096)
+    for r in rows {
+        if n >= limit { break }
+        out.push_str(r)
+        out.push_str("\n")
+        n = n + 1
+    }
+    try { std.sys.Stdio.write_out(out.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+    0
+}
+
+priv fn run_passthrough(argv: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if argv.is_empty() { return 1 }
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, sopts)? } catch {
+        std.sys.IoError { .. } => return 127,
+    }
+    let st = try { std.sys.IoChild.wait(move child)? } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    match st {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => 128u8 + number,
+        std.sys.Exit.Unknown => 1,
+    }
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    if args.is_empty() {
+        write_out(USAGE)
+        return 0
+    }
+    let cmd = args[0]
+    if cmd == "--help" || cmd == "-h" {
+        write_out(USAGE)
+        return 0
+    }
+    if cmd == "--version" || cmd == "-v" {
+        write_out("mintinstall $VERSION\n")
+        return 0
+    }
+
+    let limit: u64 = 25
+    let rest: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--limit" && i + 1 < args.len() {
+            i = i + 1
+            limit = try { std.num.parse_u64(args[i])? } catch {
+                std.Malformed { .. } => 25,
+                std.Overflow => 25,
+            }
+        } else {
+            rest.push(args[i].clone())
+        }
+        i = i + 1
+    }
+
+    if cmd == "search" {
+        if rest.is_empty() {
+            std.sys.Stdio.eprintln("mintinstall: search requires a query")
+            return 1
+        }
+        return cmd_search(rest[0], limit)
+    }
+    if cmd == "info" {
+        if rest.is_empty() {
+            std.sys.Stdio.eprintln("mintinstall: info requires a package name")
+            return 1
+        }
+        return run_passthrough(["apt", "show", rest[0].clone()])
+    }
+    if cmd == "installed" {
+        let lim = if limit == 25 { 100000u64 } else { limit }
+        return cmd_installed(lim)
+    }
+    if cmd == "categories" {
+        return cmd_categories()
+    }
+    if cmd == "install" || cmd == "remove" {
+        if rest.is_empty() {
+            std.sys.Stdio.eprintln("mintinstall: $cmd requires at least one package")
+            return 1
+        }
+        let argv: Vec<str> = ["apt", cmd.clone()]
+        for r in rest { argv.push(r.clone()) }
+        return run_passthrough(argv)
+    }
+
+    write_out(USAGE)
+    1
+}
+
+test "ascii_lower normalizes package queries" {
+    assert ascii_lower("Firefox-ESR") == "firefox-esr"
+}

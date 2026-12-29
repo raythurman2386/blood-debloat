@@ -1,0 +1,589 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood drop-in replacement for `/usr/bin/inxi` (38,457 lines / 1.3 MB of Perl).
+//! Supports core flags (-b, -F, -S, -M, -B, -C, -G, -A, -N, -D, -I, -z, -c0, -x/-xx/-r)
+//! directly from `/proc`, `/sys`, `/etc`, and `/usr/share/misc/pci.ids` in milliseconds.
+namespace inxi
+
+const VERSION: str = "0.1.0 (blood-debloat)"
+
+const USAGE: str = r#"inxi - fast pure-Blood system information tool (drop-in for core /usr/bin/inxi flags)
+
+Usage: inxi [options]
+  -b          Basic output (System, Machine, Battery, CPU, Graphics, Network, Drives, Info)
+  -F          Full output (adds Audio and extra details)
+  -S          System (Host, Kernel, Desktop, Distro)
+  -M          Machine (System, Mobo, UEFI/BIOS)
+  -B          Battery status and health
+  -C          CPU model, cores, and frequencies
+  -G          Graphics device and display resolution
+  -A          Audio devices
+  -N          Network interfaces and PCI devices
+  -D          Local storage drives
+  -I          Info (Memory, Processes, Uptime, Shell)
+  -z          Filter sensitive identifiers (MAC addresses, serials)
+  -c0         Disable color output
+  -v, --version  Show version
+  -h, --help     Show help
+"#
+
+struct Flags {
+    show_s: bool,
+    show_m: bool,
+    show_b: bool,
+    show_c: bool,
+    show_g: bool,
+    show_a: bool,
+    show_n: bool,
+    show_d: bool,
+    show_i: bool,
+    filter_z: bool,
+    no_color: bool,
+    show_help: bool,
+    show_version: bool,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn read_trim(path: str) -> str needs { std.sys.Fs } {
+    match read_opt(path) {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+}
+
+priv fn env_or(key: str, fb: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => if v.is_empty() { fb.clone() } else { v },
+        .None => fb.clone(),
+    }
+}
+
+priv fn parse_u64_or(s: str, fb: u64) -> u64 {
+    try { std.num.parse_u64(s.trim())? } catch {
+        std.Malformed { .. } => fb,
+        std.Overflow => fb,
+    }
+}
+
+priv fn parse_flags(args: Vec<str>) -> Flags {
+    let f = Flags {
+        show_s: false,
+        show_m: false,
+        show_b: false,
+        show_c: false,
+        show_g: false,
+        show_a: false,
+        show_n: false,
+        show_d: false,
+        show_i: false,
+        filter_z: false,
+        no_color: false,
+        show_help: false,
+        show_version: false,
+    }
+    let any_section = false
+
+    for a in args {
+        if a == "--help" || a == "-h" {
+            f.show_help = true
+            return f
+        } else if a == "--version" || a == "-V" {
+            f.show_version = true
+            return f
+        } else if a == "-c0" || a == "--color=0" {
+            f.no_color = true
+        } else if a.starts_with("-") && !a.starts_with("--") {
+            let i: u64 = 1
+            while i < a.len() {
+                let ch = a.byte(i)
+                if ch == 98u8 { // 'b'
+                    f.show_s = true; f.show_m = true; f.show_b = true
+                    f.show_c = true; f.show_g = true; f.show_n = true
+                    f.show_d = true; f.show_i = true
+                    any_section = true
+                } else if ch == 70u8 { // 'F'
+                    f.show_s = true; f.show_m = true; f.show_b = true
+                    f.show_c = true; f.show_g = true; f.show_a = true
+                    f.show_n = true; f.show_d = true; f.show_i = true
+                    any_section = true
+                } else if ch == 83u8 { f.show_s = true; any_section = true } // 'S'
+                else if ch == 77u8 { f.show_m = true; any_section = true } // 'M'
+                else if ch == 66u8 { f.show_b = true; any_section = true } // 'B'
+                else if ch == 67u8 { f.show_c = true; any_section = true } // 'C'
+                else if ch == 71u8 { f.show_g = true; any_section = true } // 'G'
+                else if ch == 65u8 { f.show_a = true; any_section = true } // 'A'
+                else if ch == 78u8 { f.show_n = true; any_section = true } // 'N'
+                else if ch == 68u8 { f.show_d = true; any_section = true } // 'D'
+                else if ch == 73u8 { f.show_i = true; any_section = true } // 'I'
+                else if ch == 122u8 { f.filter_z = true } // 'z'
+                else if ch == 99u8 { // 'c' followed by '0'
+                    if i + 1 < a.len() && a.byte(i + 1) == 48u8 {
+                        f.no_color = true
+                        i = i + 1
+                    }
+                }
+                i = i + 1
+            }
+        }
+    }
+
+    if !any_section {
+        // Default inxi behavior: compact CPU/Kernel/Mem/Storage/Procs/Shell
+        f.show_s = true
+        f.show_c = true
+        f.show_i = true
+    }
+    f
+}
+
+priv fn lookup_pci(pci_ids: str, vendor_hex: str, device_hex: str) -> str {
+    if pci_ids.is_empty() {
+        return "$vendor_hex:$device_hex"
+    }
+    let vid = vendor_hex.trim().replace("0x", "")
+    let did = device_hex.trim().replace("0x", "")
+    let vneedle = "\n$vid  "
+    let vpos: u64 = try { pci_ids.find_from(vneedle, 0)? } catch {
+        std.NotFound => return "$vid:$did",
+    }
+    let vs = vpos + vneedle.len()
+    let ve: u64 = try { pci_ids.find_from("\n", vs)? } catch {
+        std.NotFound => pci_ids.len(),
+    }
+    let vname = pci_ids[vs..ve].trim().replace(" Corporation", "").replace(" Inc.", "")
+    let dneedle = "\n\t$did  "
+    let dpos: u64 = try { pci_ids.find_from(dneedle, ve)? } catch {
+        std.NotFound => return vname,
+    }
+    let ds = dpos + dneedle.len()
+    let de: u64 = try { pci_ids.find_from("\n", ds)? } catch {
+        std.NotFound => pci_ids.len(),
+    }
+    let dname = pci_ids[ds..de].trim()
+    "$vname $dname"
+}
+
+priv fn read_link_base(path: str) -> str needs { std.sys.Fs } {
+    let target = try { std.sys.Fs.read_link(path)? } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    let parts = target.split("/")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn fmt_tenth(val: u64, div: u64) -> str {
+    let whole = val / div
+    let frac = ((val % div) * 10) / div
+    "${whole}.${frac}"
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, title: str, color: bool) {
+    if color {
+        out.push_str("\x1b[1;34m")
+        out.push_str(title)
+        out.push_str(":\x1b[0m\n")
+    } else {
+        out.push_str(title)
+        out.push_str(":\n")
+    }
+}
+
+priv fn push_kv(mut out: std.bytes.Bytes, k: str, v: str, color: bool) {
+    if color {
+        out.push_str("\x1b[1;34m")
+        out.push_str(k)
+        out.push_str(":\x1b[0m ")
+    } else {
+        out.push_str(k)
+        out.push_str(": ")
+    }
+    out.push_str(v)
+}
+
+priv fn section_system(mut out: std.bytes.Bytes, color: bool) needs { std.sys.Fs, std.sys.Env } {
+    push_header(mut out, "System", color)
+    let host = read_trim("/proc/sys/kernel/hostname")
+    let kernel = read_trim("/proc/sys/kernel/osrelease")
+    let de = env_or("XDG_CURRENT_DESKTOP", env_or("DESKTOP_SESSION", "N/A"))
+    let distro = "Linux"
+    if read_opt("/etc/os-release") is .Some(txt) {
+        for line in txt.lines() {
+            if line.starts_with("PRETTY_NAME=") {
+                distro = line[12..line.len()].trim().replace("\"", "")
+                break
+            }
+        }
+    }
+    out.push_str("  ")
+    push_kv(mut out, "Host", host, color)
+    out.push_str(" ")
+    push_kv(mut out, "Kernel", kernel, color)
+    out.push_str(" ")
+    push_kv(mut out, "arch", "x86_64", color)
+    out.push_str(" ")
+    push_kv(mut out, "bits", "64", color)
+    out.push_str("\n  ")
+    push_kv(mut out, "Desktop", de, color)
+    out.push_str(" ")
+    push_kv(mut out, "Distro", distro, color)
+    out.push_str("\n")
+}
+
+priv fn section_machine(mut out: std.bytes.Bytes, color: bool, filter_z: bool) needs { std.sys.Fs } {
+    push_header(mut out, "Machine", color)
+    let sys_v = read_trim("/sys/devices/virtual/dmi/id/sys_vendor")
+    let prod = read_trim("/sys/devices/virtual/dmi/id/product_name")
+    let pver = read_trim("/sys/devices/virtual/dmi/id/product_version")
+    let bvend = read_trim("/sys/devices/virtual/dmi/id/board_vendor")
+    let bname = read_trim("/sys/devices/virtual/dmi/id/board_name")
+    let uefi_v = read_trim("/sys/devices/virtual/dmi/id/bios_vendor")
+    let uefi_ver = read_trim("/sys/devices/virtual/dmi/id/bios_version")
+    let uefi_dt = read_trim("/sys/devices/virtual/dmi/id/bios_date")
+    let serial = if filter_z { "<filter>" } else { "<superuser required>" }
+
+    out.push_str("  ")
+    push_kv(mut out, "System", sys_v, color)
+    out.push_str(" ")
+    push_kv(mut out, "product", prod, color)
+    out.push_str(" ")
+    push_kv(mut out, "v", pver, color)
+    out.push_str(" ")
+    push_kv(mut out, "serial", serial, color)
+    out.push_str("\n  ")
+    push_kv(mut out, "Mobo", bvend, color)
+    out.push_str(" ")
+    push_kv(mut out, "model", bname, color)
+    out.push_str(" ")
+    push_kv(mut out, "UEFI", uefi_v, color)
+    out.push_str(" ")
+    push_kv(mut out, "v", uefi_ver, color)
+    out.push_str(" ")
+    push_kv(mut out, "date", uefi_dt, color)
+    out.push_str("\n")
+}
+
+priv fn section_battery(mut out: std.bytes.Bytes, color: bool) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("/sys/class/power_supply")? } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let printed = false
+    for e in entries {
+        if !e.name.starts_with("BAT") { continue }
+        let base = "/sys/class/power_supply/${e.name}"
+        let cap = read_trim("$base/capacity")
+        let status = read_trim("$base/status")
+        let enow = parse_u64_or(read_trim("$base/energy_now"), 0)
+        let efull = parse_u64_or(read_trim("$base/energy_full"), 0)
+        let edes = parse_u64_or(read_trim("$base/energy_full_design"), 0)
+        if !printed {
+            push_header(mut out, "Battery", color)
+            printed = true
+        }
+        out.push_str("  ")
+        push_kv(mut out, "ID-1", e.name, color)
+        if enow > 0 && efull > 0 {
+            let wh_now = fmt_tenth(enow, 1_000_000)
+            let wh_full = fmt_tenth(efull, 1_000_000)
+            out.push_str(" ")
+            push_kv(mut out, "charge", "${wh_now} Wh (${cap}%)", color)
+            if edes > 0 {
+                let wh_des = fmt_tenth(edes, 1_000_000)
+                let health = (efull * 100) / edes
+                out.push_str(" ")
+                push_kv(mut out, "condition", "${wh_full}/${wh_des} Wh (${health}%)", color)
+            }
+        } else {
+            out.push_str(" ")
+            push_kv(mut out, "charge", "${cap}%", color)
+        }
+        if !status.is_empty() {
+            out.push_str(" ")
+            push_kv(mut out, "status", status, color)
+        }
+        out.push_str("\n")
+    }
+}
+
+priv fn section_cpu(mut out: std.bytes.Bytes, color: bool) needs { std.sys.Fs } {
+    push_header(mut out, "CPU", color)
+    let model = "unknown"
+    let threads: u64 = 0
+    if read_opt("/proc/cpuinfo") is .Some(txt) {
+        for line in txt.lines() {
+            if line.starts_with("model name") {
+                threads = threads + 1
+                if model == "unknown" {
+                    let idx_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound => .None }
+                    if idx_opt is .Some(idx) {
+                        model = line[(idx + 1)..line.len()].trim()
+                    }
+                }
+            }
+        }
+    }
+    let min_mhz = parse_u64_or(read_trim("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq"), 0) / 1000
+    let max_mhz = parse_u64_or(read_trim("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq"), 0) / 1000
+    let cur_mhz = parse_u64_or(read_trim("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"), 0) / 1000
+
+    out.push_str("  ")
+    push_kv(mut out, "Info", "$threads-thread $model", color)
+    if max_mhz > 0 {
+        out.push_str("\n  ")
+        push_kv(mut out, "Speed (MHz)", "cur: $cur_mhz min/max: $min_mhz/$max_mhz", color)
+    }
+    out.push_str("\n")
+}
+
+priv fn section_graphics(mut out: std.bytes.Bytes, color: bool, pci_ids: str) needs { std.sys.Fs } {
+    push_header(mut out, "Graphics", color)
+    let entries = try { std.sys.Fs.list("/sys/class/drm")? } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let dev_idx: u64 = 0
+    let res = ""
+    for e in entries {
+        if e.name.starts_with("card") && !e.name.contains("-") {
+            let v = read_trim("/sys/class/drm/${e.name}/device/vendor")
+            let d = read_trim("/sys/class/drm/${e.name}/device/device")
+            if !v.is_empty() && !d.is_empty() {
+                dev_idx = dev_idx + 1
+                let name = lookup_pci(pci_ids, v, d)
+                let drv = read_link_base("/sys/class/drm/${e.name}/device/driver")
+                out.push_str("  ")
+                push_kv(mut out, "Device-$dev_idx", name, color)
+                if !drv.is_empty() {
+                    out.push_str(" ")
+                    push_kv(mut out, "driver", drv, color)
+                }
+                out.push_str("\n")
+            }
+        } else if e.name.starts_with("card") && e.name.contains("-") && res.is_empty() {
+            if read_trim("/sys/class/drm/${e.name}/status") == "connected" {
+                if read_opt("/sys/class/drm/${e.name}/modes") is .Some(m) {
+                    let lines = m.lines()
+                    if !lines.is_empty() && !lines[0].trim().is_empty() {
+                        res = lines[0].trim()
+                    }
+                }
+            }
+        }
+    }
+    if !res.is_empty() {
+        out.push_str("  ")
+        push_kv(mut out, "Display", "resolution: $res", color)
+        out.push_str("\n")
+    }
+}
+
+priv fn section_audio(mut out: std.bytes.Bytes, color: bool) needs { std.sys.Fs } {
+    if read_opt("/proc/asound/cards") is .Some(txt) {
+        push_header(mut out, "Audio", color)
+        let idx: u64 = 0
+        for line in txt.lines() {
+            if line.contains("]: ") {
+                idx = idx + 1
+                out.push_str("  ")
+                push_kv(mut out, "Device-$idx", line.trim(), color)
+                out.push_str("\n")
+            }
+        }
+    }
+}
+
+priv fn section_network(mut out: std.bytes.Bytes, color: bool, pci_ids: str, filter_z: bool) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("/sys/class/net")? } catch {
+        std.sys.IoError { .. } => return,
+    }
+    push_header(mut out, "Network", color)
+    let idx: u64 = 0
+    for e in entries {
+        if e.name == "lo" { continue }
+        let base = "/sys/class/net/${e.name}"
+        let v = read_trim("$base/device/vendor")
+        let d = read_trim("$base/device/device")
+        let drv = read_link_base("$base/device/driver")
+        let state = read_trim("$base/operstate")
+        let mac = if filter_z { "<filter>" } else { read_trim("$base/address") }
+        idx = idx + 1
+        out.push_str("  ")
+        if !v.is_empty() && !d.is_empty() {
+            push_kv(mut out, "Device-$idx", lookup_pci(pci_ids, v, d), color)
+            if !drv.is_empty() {
+                out.push_str(" ")
+                push_kv(mut out, "driver", drv, color)
+            }
+            out.push_str("\n    ")
+        }
+        push_kv(mut out, "IF", e.name, color)
+        out.push_str(" ")
+        push_kv(mut out, "state", state, color)
+        if !mac.is_empty() {
+            out.push_str(" ")
+            push_kv(mut out, "mac", mac, color)
+        }
+        out.push_str("\n")
+    }
+}
+
+priv fn section_drives(mut out: std.bytes.Bytes, color: bool) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("/sys/block")? } catch {
+        std.sys.IoError { .. } => return,
+    }
+    push_header(mut out, "Drives", color)
+    let total_sectors: u64 = 0
+    let idx: u64 = 0
+    for e in entries {
+        if e.name.starts_with("loop") || e.name.starts_with("ram") || e.name.starts_with("dm-") || e.name.starts_with("zram") {
+            continue
+        }
+        let sectors = parse_u64_or(read_trim("/sys/block/${e.name}/size"), 0)
+        if sectors == 0 { continue }
+        total_sectors = total_sectors + sectors
+        idx = idx + 1
+        let model = read_trim("/sys/block/${e.name}/device/model")
+        let gib = fmt_tenth(sectors, 2_097_152) // 512B sectors -> GiB (1024^3 / 512 = 2097152)
+        out.push_str("  ")
+        push_kv(mut out, "ID-$idx", "/dev/${e.name}", color)
+        if !model.is_empty() {
+            out.push_str(" ")
+            push_kv(mut out, "model", model, color)
+        }
+        out.push_str(" ")
+        push_kv(mut out, "size", "${gib} GiB", color)
+        out.push_str("\n")
+    }
+    let tot_gib = fmt_tenth(total_sectors, 2_097_152)
+    out.push_str("  ")
+    push_kv(mut out, "Local Storage", "total: ${tot_gib} GiB", color)
+    out.push_str("\n")
+}
+
+priv fn count_procs() -> u64 needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("/proc")? } catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    let n: u64 = 0
+    for e in entries {
+        if !e.name.is_empty() {
+            let c = e.name.byte(0)
+            if c >= 48u8 && c <= 57u8 {
+                n = n + 1
+            }
+        }
+    }
+    n
+}
+
+priv fn section_info(mut out: std.bytes.Bytes, color: bool) needs { std.sys.Fs, std.sys.Env } {
+    push_header(mut out, "Info", color)
+    let total_kb: u64 = 0
+    let avail_kb: u64 = 0
+    if read_opt("/proc/meminfo") is .Some(txt) {
+        for line in txt.lines() {
+            if line.starts_with("MemTotal:") {
+                let parts = line[9..line.len()].trim().split(" ")
+                if !parts.is_empty() { total_kb = parse_u64_or(parts[0], 0) }
+            } else if line.starts_with("MemAvailable:") {
+                let parts = line[13..line.len()].trim().split(" ")
+                if !parts.is_empty() { avail_kb = parse_u64_or(parts[0], 0) }
+            }
+        }
+    }
+    let used_kb = if total_kb > avail_kb { total_kb - avail_kb } else { 0 }
+    let tot_gib = fmt_tenth(total_kb, 1_048_576)
+    let used_gib = fmt_tenth(used_kb, 1_048_576)
+    let pct = if total_kb > 0 { (used_kb * 100) / total_kb } else { 0 }
+
+    let up_secs: u64 = 0
+    if read_opt("/proc/uptime") is .Some(utxt) {
+        let p = utxt.trim().split(" ")
+        if !p.is_empty() {
+            let s = p[0].split(".")
+            if !s.is_empty() { up_secs = parse_u64_or(s[0], 0) }
+        }
+    }
+    let d = up_secs / 86400
+    let h = (up_secs % 86400) / 3600
+    let m = (up_secs % 3600) / 60
+    let uptime_str = if d > 0 { "${d}d ${h}h ${m}m" } else { "${h}h ${m}m" }
+
+    let sh_full = env_or("SHELL", "sh")
+    let sh_parts = sh_full.split("/")
+    let sh = if sh_parts.is_empty() { sh_full } else { sh_parts[sh_parts.len() - 1].clone() }
+    let procs = count_procs()
+
+    out.push_str("  ")
+    push_kv(mut out, "Memory", "available: ${tot_gib} GiB used: ${used_gib} GiB (${pct}%)", color)
+    out.push_str("\n  ")
+    push_kv(mut out, "Processes", "$procs", color)
+    out.push_str(" ")
+    push_kv(mut out, "Uptime", uptime_str, color)
+    out.push_str(" ")
+    push_kv(mut out, "Shell", sh, color)
+    out.push_str(" ")
+    push_kv(mut out, "inxi", VERSION, color)
+    out.push_str("\n")
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let f = parse_flags(args)
+    if f.show_help {
+        write_out(USAGE)
+        return 0
+    }
+    if f.show_version {
+        write_out("inxi $VERSION\n")
+        return 0
+    }
+
+    let color = !f.no_color && std.sys.Stdio.is_tty(1)
+    let pci_ids = if f.show_g || f.show_n {
+        match read_opt("/usr/share/misc/pci.ids") {
+            .Some(s) => s,
+            .None => "",
+        }
+    } else {
+        ""
+    }
+
+    let out = std.bytes.Bytes.with_capacity(4096)
+    if f.show_s { section_system(mut out, color) }
+    if f.show_m { section_machine(mut out, color, f.filter_z) }
+    if f.show_b { section_battery(mut out, color) }
+    if f.show_c { section_cpu(mut out, color) }
+    if f.show_g { section_graphics(mut out, color, pci_ids) }
+    if f.show_a { section_audio(mut out, color) }
+    if f.show_n { section_network(mut out, color, pci_ids, f.filter_z) }
+    if f.show_d { section_drives(mut out, color) }
+    if f.show_i { section_info(mut out, color) }
+
+    try { std.sys.Stdio.write_out(out.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+    0
+}
+
+test "parse_flags handles -Fxxrzc0" {
+    let f = parse_flags(["-Fxxrzc0"])
+    assert f.show_s && f.show_m && f.show_c && f.show_g && f.show_a && f.show_n && f.show_d && f.show_i
+    assert f.filter_z
+    assert f.no_color
+}

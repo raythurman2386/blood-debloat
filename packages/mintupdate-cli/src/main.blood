@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood drop-in replacement for Linux Mint's `mintupdate-cli` (Python 3).
+//! Supports `list` and `upgrade` with security/kernel filters, blacklist
+//! (`/etc/mintupdate.blacklist`), dry-run, and unattended upgrade flags.
+namespace mintupdate_cli
+
+const VERSION: str = "0.1.0 (blood-debloat)"
+
+const USAGE: str = r#"usage: mintupdate-cli [-h] [-k | -s] [-i IGNORE] [-r] [-d] [-y]
+                      [--install-recommends] [--keep-configuration] [-v]
+                      command
+
+positional arguments:
+  command               command to run (possible commands are: list, upgrade)
+
+options:
+  -h, --help            show this help message and exit
+  -k, --only-kernel     only include kernel updates
+  -s, --only-security   only include security updates
+  -i IGNORE, --ignore IGNORE
+                        comma-separated list of package names to ignore
+  -r, --refresh-cache   refresh the APT cache before checking
+  -d, --dry-run         simulation mode, don't upgrade anything
+  -y, --yes             automatically answer yes to prompts
+  --install-recommends  install recommended packages
+  --keep-configuration  keep local changes in configuration files
+  -v, --version         display version
+"#
+
+struct UpdateItem {
+    kind: str,
+    pkg: str,
+    old_ver: str,
+    new_ver: str,
+}
+
+struct CliOpts {
+    command: str,
+    only_kernel: bool,
+    only_security: bool,
+    ignore_csv: str,
+    refresh_cache: bool,
+    dry_run: bool,
+    yes: bool,
+    install_recommends: bool,
+    keep_config: bool,
+    show_help: bool,
+    show_version: bool,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn parse_args(args: Vec<str>) -> CliOpts {
+    let command = ""
+    let only_kernel = false
+    let only_security = false
+    let ignore_csv = ""
+    let refresh_cache = false
+    let dry_run = false
+    let yes = false
+    let install_recommends = false
+    let keep_config = false
+    let show_help = false
+    let show_version = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            show_help = true
+        } else if a == "-v" || a == "--version" {
+            show_version = true
+        } else if a == "-k" || a == "--only-kernel" {
+            only_kernel = true
+        } else if a == "-s" || a == "--only-security" {
+            only_security = true
+        } else if a == "-r" || a == "--refresh-cache" {
+            refresh_cache = true
+        } else if a == "-d" || a == "--dry-run" {
+            dry_run = true
+        } else if a == "-y" || a == "--yes" {
+            yes = true
+        } else if a == "--install-recommends" {
+            install_recommends = true
+        } else if a == "--keep-configuration" {
+            keep_config = true
+        } else if a == "-i" || a == "--ignore" {
+            i = i + 1
+            if i < args.len() {
+                ignore_csv = args[i].clone()
+            }
+        } else if !a.starts_with("-") && command.is_empty() {
+            command = a.clone()
+        }
+        i = i + 1
+    }
+
+    CliOpts {
+        command,
+        only_kernel,
+        only_security,
+        ignore_csv,
+        refresh_cache,
+        dry_run,
+        yes,
+        install_recommends,
+        keep_config,
+        show_help,
+        show_version,
+    }
+}
+
+priv fn is_kernel_pkg(name: str) -> bool {
+    name.starts_with("linux-image-") || name.starts_with("linux-headers-") ||
+    name.starts_with("linux-modules-") || name.starts_with("linux-generic") ||
+    name.starts_with("linux-libc-dev")
+}
+
+priv fn parse_inst_lines(stdout: str) -> Vec<UpdateItem> {
+    let items: Vec<UpdateItem> = []
+    for line in stdout.lines() {
+        if !line.starts_with("Inst ") {
+            continue
+        }
+        let parts = line.split(" ")
+        if parts.len() < 3 {
+            continue
+        }
+        let pkg = parts[1].clone()
+        let old_ver = ""
+        let new_ver = ""
+        if parts[2].starts_with("[") {
+            old_ver = parts[2].replace("[", "").replace("]", "")
+            if parts.len() >= 4 {
+                new_ver = parts[3].replace("(", "")
+            }
+        } else if parts[2].starts_with("(") {
+            new_ver = parts[2].replace("(", "")
+        }
+        let is_sec = line.contains("-security") || line.contains("Ubuntu-Security")
+        let kind = if is_kernel_pkg(pkg) {
+            "kernel"
+        } else if is_sec {
+            "security"
+        } else {
+            "update"
+        }
+        items.push(UpdateItem { kind, pkg, old_ver, new_ver })
+    }
+    items
+}
+
+priv fn load_blacklist(ignore_csv: str) -> Set<str> needs { std.sys.Fs } {
+    let bl = Set.new<str>()
+    if !ignore_csv.is_empty() {
+        for p in ignore_csv.split(",") {
+            let t = p.trim()
+            if !t.is_empty() {
+                let _ = bl.insert(t)
+            }
+        }
+    }
+    let file_opt: Option<str> = try { .Some(std.sys.Fs.read_text("/etc/mintupdate.blacklist")?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if file_opt is .Some(txt) {
+        for raw in txt.lines() {
+            let line = raw.trim()
+            if !line.is_empty() && !line.starts_with("#") {
+                let _ = bl.insert(line)
+            }
+        }
+    }
+    bl
+}
+
+priv fn filter_items(items: Vec<UpdateItem>, opts: CliOpts, bl: Set<str>) -> Vec<UpdateItem> {
+    let out: Vec<UpdateItem> = []
+    for it in items {
+        if bl.contains(it.pkg) || bl.contains("${it.pkg}=${it.new_ver}") {
+            continue
+        }
+        if opts.only_security && it.kind != "security" {
+            continue
+        }
+        if opts.only_kernel && it.kind != "kernel" {
+            continue
+        }
+        out.push(UpdateItem {
+            kind: it.kind.clone(),
+            pkg: it.pkg.clone(),
+            old_ver: it.old_ver.clone(),
+            new_ver: it.new_ver.clone(),
+        })
+    }
+    out
+}
+
+priv fn is_root() -> bool needs { std.sys.Fs } {
+    let txt = try { std.sys.Fs.read_text("/proc/self/status")? } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    for line in txt.lines() {
+        if line.starts_with("Uid:") {
+            let parts = line[4..line.len()].trim().split("\t")
+            return !parts.is_empty() && parts[0].trim() == "0"
+        }
+    }
+    false
+}
+
+priv fn run_passthrough(argv: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if argv.is_empty() { return 1 }
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, sopts)? } catch {
+        std.sys.IoError { .. } => return 127,
+    }
+    let st = try { std.sys.IoChild.wait(move child)? } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    match st {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => 128u8 + number,
+        std.sys.Exit.Unknown => 1,
+    }
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let opts = parse_args(args)
+    if opts.show_help {
+        write_out(USAGE)
+        return 0
+    }
+    if opts.show_version {
+        write_out("mintupdate-cli $VERSION\n")
+        return 0
+    }
+    if opts.command != "list" && opts.command != "upgrade" {
+        write_out(USAGE)
+        return 1
+    }
+
+    if opts.refresh_cache {
+        let rc = if is_root() {
+            run_passthrough(["apt-get", "update"])
+        } else {
+            run_passthrough(["sudo", "apt-get", "update"])
+        }
+        if rc != 0 { return rc }
+    }
+
+    let sim = std.sys.command("apt-get")
+    sim.args = ["-s", "-o", "Debug::NoLocking=true", "dist-upgrade"]
+    sim.stdout = std.sys.Stream.Capture
+    sim.stderr = std.sys.Stream.Null
+    let out = try { std.sys.Process.run_status(sim)? } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+
+    let bl = load_blacklist(opts.ignore_csv)
+    let all_items = parse_inst_lines(out.stdout)
+    let items = filter_items(all_items, opts, bl)
+
+    if opts.command == "list" {
+        for it in items {
+            write_out("${it.kind}\t${it.pkg}\t${it.new_ver}\n")
+        }
+        return 0
+    }
+
+    if items.is_empty() {
+        write_out("No matching updates to install.\n")
+        return 0
+    }
+
+    let argv: Vec<str> = []
+    if !is_root() && !opts.dry_run {
+        argv.push("sudo")
+    }
+    argv.push("apt-get")
+    argv.push("install")
+    if opts.dry_run {
+        argv.push("-s")
+        argv.push("-o")
+        argv.push("Debug::NoLocking=true")
+    }
+    if opts.yes {
+        argv.push("-y")
+    }
+    if opts.install_recommends {
+        argv.push("--install-recommends")
+    }
+    if opts.keep_config {
+        argv.push("-o")
+        argv.push("Dpkg::Options::=--force-confold")
+    }
+    for it in items {
+        argv.push(it.pkg.clone())
+    }
+    run_passthrough(argv)
+}
+
+test "parse_inst_lines classifies security, kernel, and normal updates" {
+    let sample = "Inst linux-image-7.0.0-45-generic (7.0.0-45 Ubuntu:24.04/noble-updates [amd64])\nInst curl [8.5-1] (8.5-2 Ubuntu:24.04/noble-security [amd64])\nInst vim [9.1-1] (9.1-2 Ubuntu:24.04/noble-updates [amd64])\n"
+    let items = parse_inst_lines(sample)
+    assert items.len() == 3
+    assert items[0].kind == "kernel"
+    assert items[1].kind == "security"
+    assert items[2].kind == "update"
+}
