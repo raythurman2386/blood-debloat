@@ -1,0 +1,219 @@
+// =============================================================================
+// Blood Desktop — Opinionated Niri Configuration (Scrollable Tiling)
+// =============================================================================
+// Matching macOS-clean geometry, subtle rounded corners (10 px), hairline
+// borders, smooth spring animations, and cohesive Blood Desktop keybindings.
+//
+// Live theme palette overrides are emitted by `palette theme set <name>` /
+// `palette theme sync` into:
+//   ~/.config/blood-desktop/generated/niri-theme.kdl
+// =============================================================================
+
+prefer-no-csd
+
+environment {
+    QT_QPA_PLATFORM "wayland;xcb"
+    GDK_BACKEND "wayland,x11,*"
+    MOZ_ENABLE_WAYLAND "1"
+}
+
+input {
+    keyboard {
+        xkb {
+            layout "us"
+        }
+        repeat-delay 280
+        repeat-rate 35
+    }
+
+    touchpad {
+        tap
+        natural-scroll
+        dwt
+    }
+
+    mouse {
+        accel-profile "flat"
+    }
+
+    focus-follows-mouse max-scroll-amount="10%"
+}
+
+// -----------------------------------------------------------------------------
+// Layout — macOS-Clean Spacing & Hairline Borders
+// -----------------------------------------------------------------------------
+layout {
+    gaps 12
+    center-focused-column "on-overflow"
+
+    preset-column-widths {
+        proportion 0.33333
+        proportion 0.5
+        proportion 0.66667
+    }
+
+    default-column-width { proportion 0.5; }
+
+    focus-ring {
+        off
+    }
+
+    border {
+        width 1
+        // Default mint-dark fallback; sync with ~/.config/blood-desktop/generated/niri-theme.kdl
+        active-color "#388854"
+        inactive-color "#383E4C"
+        urgent-color "#923038"
+    }
+
+    shadow {
+        on
+        softness 22
+        spread 4
+        offset x=0 y=6
+        color "#00000048"
+    }
+
+    struts {
+        left 4
+        right 4
+        top 4
+        bottom 4
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Animations — Crisp Spring Motion
+// -----------------------------------------------------------------------------
+animations {
+    slowdown 1.0
+
+    window-open {
+        spring damping-ratio=0.92 stiffness=900 epsilon=0.0001
+    }
+
+    window-close {
+        duration-ms 160
+        curve "ease-out-cubic"
+    }
+
+    horizontal-view-movement {
+        spring damping-ratio=0.90 stiffness=820 epsilon=0.0001
+    }
+
+    workspace-switch {
+        spring damping-ratio=0.92 stiffness=880 epsilon=0.0001
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Window Rules — Rounded Corners & Floating Blood Popovers
+// -----------------------------------------------------------------------------
+window-rule {
+    geometry-corner-radius 10
+    clip-to-geometry true
+}
+
+// Launcher (Spotlight / Command Palette)
+window-rule {
+    match app-id=r#"^launcher$"#
+    match title=r#"^Launcher.*"#
+    open-floating true
+    default-column-width { fixed 680; }
+    default-window-height { fixed 460; }
+}
+
+// Calculator
+window-rule {
+    match app-id=r#"^calc$"#
+    match title=r#"^Calculator.*"#
+    open-floating true
+    default-column-width { fixed 420; }
+    default-window-height { fixed 560; }
+}
+
+// Power & Battery Monitor
+window-rule {
+    match app-id=r#"^power$"#
+    match title=r#"^Power.*"#
+    open-floating true
+    default-column-width { fixed 640; }
+    default-window-height { fixed 460; }
+}
+
+// Palette (Theme Studio & Color Picker)
+window-rule {
+    match app-id=r#"^palette$"#
+    match title=r#"^Palette.*"#
+    open-floating true
+    default-column-width { fixed 720; }
+    default-window-height { fixed 480; }
+}
+
+// -----------------------------------------------------------------------------
+// Keybindings — Pure-Blood Desktop Suite + Scrollable Ergonomics
+// -----------------------------------------------------------------------------
+binds {
+    // Blood Desktop Suite
+    Mod+Space       { spawn "launcher"; }
+    Mod+Shift+T     { spawn "palette"; }
+    Mod+Escape      { spawn "sysmon"; }
+    Mod+Shift+D     { spawn "diskmap"; }
+    Mod+Shift+C     { spawn "calc"; }
+    Mod+Shift+N     { spawn "sticky"; }
+    Mod+Shift+P     { spawn "power"; }
+
+    // Core Apps & Window Controls
+    Mod+Return      { spawn "ghostty"; }
+    Mod+B           { spawn "firefox"; }
+    Mod+E           { spawn "nemo"; }
+    Mod+Q           { close-window; }
+    Mod+V           { toggle-window-floating; }
+    Mod+F           { fullscreen-window; }
+    Mod+M           { maximize-column; }
+    Mod+R           { switch-preset-column-width; }
+    Mod+Shift+Q     { quit; }
+
+    // Scrollable Column Navigation
+    Mod+Left        { focus-column-left; }
+    Mod+Right       { focus-column-right; }
+    Mod+Up          { focus-window-up; }
+    Mod+Down        { focus-window-down; }
+    Mod+H           { focus-column-left; }
+    Mod+L           { focus-column-right; }
+    Mod+K           { focus-window-up; }
+    Mod+J           { focus-window-down; }
+
+    Mod+Shift+Left  { move-column-left; }
+    Mod+Shift+Right { move-column-right; }
+    Mod+Shift+Up    { move-window-up; }
+    Mod+Shift+Down  { move-window-down; }
+
+    // Workspaces 1–9
+    Mod+1           { focus-workspace 1; }
+    Mod+2           { focus-workspace 2; }
+    Mod+3           { focus-workspace 3; }
+    Mod+4           { focus-workspace 4; }
+    Mod+5           { focus-workspace 5; }
+    Mod+6           { focus-workspace 6; }
+    Mod+7           { focus-workspace 7; }
+    Mod+8           { focus-workspace 8; }
+    Mod+9           { focus-workspace 9; }
+
+    Mod+Shift+1     { move-column-to-workspace 1; }
+    Mod+Shift+2     { move-column-to-workspace 2; }
+    Mod+Shift+3     { move-column-to-workspace 3; }
+    Mod+Shift+4     { move-column-to-workspace 4; }
+    Mod+Shift+5     { move-column-to-workspace 5; }
+    Mod+Shift+6     { move-column-to-workspace 6; }
+    Mod+Shift+7     { move-column-to-workspace 7; }
+    Mod+Shift+8     { move-column-to-workspace 8; }
+    Mod+Shift+9     { move-column-to-workspace 9; }
+
+    // Media & Brightness
+    XF86AudioRaiseVolume allow-when-locked=true { spawn "wpctl" "set-volume" "-l" "1.0" "@DEFAULT_AUDIO_SINK@" "5%+"; }
+    XF86AudioLowerVolume allow-when-locked=true { spawn "wpctl" "set-volume" "@DEFAULT_AUDIO_SINK@" "5%-"; }
+    XF86AudioMute        allow-when-locked=true { spawn "wpctl" "set-mute" "@DEFAULT_AUDIO_SINK@" "toggle"; }
+    XF86MonBrightnessUp  allow-when-locked=true { spawn "brightnessctl" "set" "5%+"; }
+    XF86MonBrightnessDown allow-when-locked=true { spawn "brightnessctl" "set" "5%-"; }
+}

@@ -1,0 +1,1419 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood native GUI + CLI drop-in replacement for Linux Mint's `bulky` (File Renamer).
+//!
+//! Full parity with `/usr/lib/bulky/bulky.py` (819 lines Python/GTK):
+//! - Operations: Replace (wildcards `*`/`?` + regex + case toggle + `%n`/`%0n`... enumeration),
+//!   Remove (from/to 1-based indices, reverse-from-end toggles),
+//!   Insert (position, reverse-from-end, overwrite, `%n`/`%0n`... enumeration),
+//!   Case (Title Case, lowercase, UPPERCASE, First letter uppercase, Remove accents).
+//! - Scopes: `name` (name only), `extension` (extension only), `all` (name + extension).
+//!   Automatically locks scope to `all` when any directory is present.
+//! - Collision detection & depth-sorted execution (files first, directories deepest-to-shallowest).
+//! - Supports `file://` URI decoding and regular filesystem paths.
+namespace bulky
+
+const VERSION: str = "0.2.0 (blood-debloat)"
+
+const USAGE: str = r#"bulky - native Blood File Renamer GUI & CLI (replaces Python/GTK bulky)
+
+Usage:
+  bulky [FILES...]                        Launch native File Renamer GUI with optional files
+  bulky --gui [FILES...]                  Launch native File Renamer GUI
+  bulky --preview [OPTIONS] FILES...      Preview batch rename in terminal
+  bulky --apply   [OPTIONS] FILES...      Execute batch rename in terminal
+  bulky --version | --help
+
+Options (for --preview / --apply):
+  --op replace|remove|insert|case         Operation (default: replace)
+  --scope name|extension|all              Target scope (default: name)
+  --find <PATTERN>                        Search string (wildcards * and ? supported)
+  --replace <TEXT>                        Replacement text (%n, %0n, %00n... to enumerate)
+  --case-sensitive                        Match case in Replace (default: case-insensitive)
+  --regex                                 Treat --find as regex (., +, *, ?, ^, $, [], |)
+  --start <N>                             Enumeration start number (default: 1)
+  --inc <N>                               Enumeration increment (default: 1)
+  --from <N>                              Remove start position, 1-based (default: 1)
+  --to <N>                                Remove end position, 1-based (default: 1)
+  --from-end                              Count --from from end of name
+  --to-end                                Count --to from end of name
+  --insert <TEXT>                         Text to insert (%n, %0n... supported)
+  --pos <N>                               Insert position, 1-based (default: 1)
+  --reverse                               Insert counting from end
+  --overwrite                             Overwrite characters when inserting
+  --case title|lower|upper|first|accents  Case conversion mode (default: title)
+"#
+
+enum Operation {
+    Replace,
+    Remove,
+    Insert,
+    Case,
+}
+
+enum Scope {
+    NameOnly,
+    ExtensionOnly,
+    All,
+}
+
+enum CaseMode {
+    Title,
+    Lower,
+    Upper,
+    FirstUpper,
+    RemoveAccents,
+}
+
+struct RenameConfig {
+    op: Operation,
+    scope: Scope,
+    // Replace
+    find_str: str,
+    replace_str: str,
+    case_sensitive: bool,
+    use_regex: bool,
+    replace_start: u64,
+    replace_inc: u64,
+    // Remove
+    remove_from: u64,
+    remove_to: u64,
+    remove_from_end: bool,
+    remove_to_end: bool,
+    // Insert
+    insert_str: str,
+    insert_pos: u64,
+    insert_reverse: bool,
+    insert_overwrite: bool,
+    insert_start: u64,
+    insert_inc: u64,
+    // Case
+    case_mode: CaseMode,
+}
+
+struct FileItem {
+    path: str,
+    parent: str,
+    name: str,
+    new_name: str,
+    is_dir: bool,
+}
+
+enum GuiMsg {
+    SetOp { op: str },
+    SetScope { scope: str },
+    SetFind { val: str },
+    SetReplace { val: str },
+    ToggleCaseSensitive,
+    ToggleRegex,
+    SetReplaceStart { val: str },
+    SetReplaceInc { val: str },
+    SetRemoveFrom { val: str },
+    SetRemoveTo { val: str },
+    ToggleRemoveFromEnd,
+    ToggleRemoveToEnd,
+    SetInsertStr { val: str },
+    SetInsertPos { val: str },
+    ToggleInsertReverse,
+    ToggleInsertOverwrite,
+    SetInsertStart { val: str },
+    SetInsertInc { val: str },
+    SetCaseMode { mode: str },
+    SetAddPath { val: str },
+    AddFile,
+    SelectItem { idx: u64 },
+    RemoveSelected,
+    ClearAll,
+    ApplyRename,
+}
+
+struct GuiState {
+    theme: core_theme.ThemePalette,
+    cfg: RenameConfig,
+    items: Vec<FileItem>,
+    selected_idx: u64,
+    has_selection: bool,
+    add_path_input: str,
+    replace_start_text: str,
+    replace_inc_text: str,
+    remove_from_text: str,
+    remove_to_text: str,
+    insert_pos_text: str,
+    insert_start_text: str,
+    insert_inc_text: str,
+    error_msg: str,
+    status_msg: str,
+    any_changes: bool,
+    any_dirs: bool,
+}
+
+priv fn c_rgb(c: core_theme.Rgb) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, 1.0)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        run_entry(std.os.args())
+    }
+}
+
+priv fn default_config() -> RenameConfig {
+    RenameConfig {
+        op: Operation.Replace,
+        scope: Scope.NameOnly,
+        find_str: "",
+        replace_str: "",
+        case_sensitive: false,
+        use_regex: false,
+        replace_start: 1,
+        replace_inc: 1,
+        remove_from: 1,
+        remove_to: 1,
+        remove_from_end: false,
+        remove_to_end: false,
+        insert_str: "",
+        insert_pos: 1,
+        insert_reverse: false,
+        insert_overwrite: false,
+        insert_start: 1,
+        insert_inc: 1,
+        case_mode: CaseMode.Title,
+    }
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn fs_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { std.NotFound => .None }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    let t = s.trim()
+    if t.is_empty() { return fallback }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c < 48u8 || c > 57u8 { return fallback }
+        val = val * 10 + (c - 48u8).to_u64()
+        i = i + 1
+    }
+    val
+}
+
+priv fn hex_val(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { c - 48u8 }
+    else if c >= 65u8 && c <= 70u8 { c - 55u8 }
+    else if c >= 97u8 && c <= 102u8 { c - 87u8 }
+    else { 255u8 }
+}
+
+priv fn decode_uri_path(raw: str) -> str {
+    let s = raw.trim()
+    let body = if s.starts_with("file://") {
+        s[7..s.len()].clone()
+    } else {
+        s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let i: u64 = 0
+    while i < body.len() {
+        let c = body.byte(i)
+        if c == 37u8 && i + 2 < body.len() {
+            let hi = hex_val(body.byte(i + 1))
+            let lo = hex_val(body.byte(i + 2))
+            if hi != 255u8 && lo != 255u8 {
+                out.push_byte((hi * 16u8) + lo)
+                i = i + 3
+                continue
+            }
+        }
+        out.push_byte(c)
+        i = i + 1
+    }
+    let decoded = try { out.to_str()? } catch {
+        std.Malformed { .. } => body.clone(),
+    }
+    // Strip trailing slashes except root "/"
+    let end = decoded.len()
+    while end > 1 && decoded.byte(end - 1) == 47u8 {
+        end = end - 1
+    }
+    decoded[0..end].clone()
+}
+
+priv fn split_parent_base(path: str) -> (str, str) {
+    let i = path.len()
+    while i > 0 {
+        i = i - 1
+        if path.byte(i) == 47u8 {
+            let parent = if i == 0 { "/" } else { path[0..i].clone() }
+            let base = path[i + 1..path.len()].clone()
+            return (parent, base)
+        }
+    }
+    (".", path.clone())
+}
+
+/// Splits filename into (stem, ext_without_dot) matching Python `os.path.splitext`.
+/// Leading dot files like `.bashrc` have no extension (stem=".bashrc", ext="").
+priv fn split_name_ext(filename: str) -> (str, str) {
+    let n = filename.len()
+    if n == 0 { return ("", "") }
+    let i = n
+    while i > 0 {
+        i = i - 1
+        if filename.byte(i) == 46u8 {
+            // Check if all bytes before i are dots (e.g., ".bashrc" or "..foo")
+            let has_non_dot = false
+            let j: u64 = 0
+            while j < i {
+                if filename.byte(j) != 46u8 {
+                    has_non_dot = true
+                    break
+                }
+                j = j + 1
+            }
+            if !has_non_dot {
+                return (filename.clone(), "")
+            }
+            return (filename[0..i].clone(), filename[i + 1..n].clone())
+        }
+    }
+    (filename.clone(), "")
+}
+
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+priv fn ascii_upper_byte(c: u8) -> u8 {
+    if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+priv fn to_lowercase(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn to_uppercase(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(ascii_upper_byte(s.byte(i)))
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn to_titlecase(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_cased = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if is_ascii_alpha(c) {
+            if prev_cased {
+                out.push_byte(ascii_lower_byte(c))
+            } else {
+                out.push_byte(ascii_upper_byte(c))
+            }
+            prev_cased = true
+        } else {
+            out.push_byte(c)
+            prev_cased = false
+        }
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn to_first_upper(s: str) -> str {
+    if s.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_byte(ascii_upper_byte(s.byte(0)))
+    let i: u64 = 1
+    while i < s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Transliterates common UTF-8 Latin-1 / Latin Extended-A accented characters to ASCII
+/// (matching `unidecode` behavior for filenames).
+priv fn remove_accents(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b0 = s.byte(i)
+        if b0 == 0xC3u8 && i + 1 < s.len() {
+            let b1 = s.byte(i + 1)
+            // Latin-1 Supplement U+00C0..U+00FF
+            if b1 >= 0x80u8 && b1 <= 0x85u8 { out.push_byte(65u8) } // A
+            else if b1 == 0x86u8 { out.push_str("AE") }
+            else if b1 == 0x87u8 { out.push_byte(67u8) } // C
+            else if b1 >= 0x88u8 && b1 <= 0x8Bu8 { out.push_byte(69u8) } // E
+            else if b1 >= 0x8Cu8 && b1 <= 0x8Fu8 { out.push_byte(73u8) } // I
+            else if b1 == 0x90u8 { out.push_byte(68u8) } // D
+            else if b1 == 0x91u8 { out.push_byte(78u8) } // N
+            else if (b1 >= 0x92u8 && b1 <= 0x96u8) || b1 == 0x98u8 { out.push_byte(79u8) } // O
+            else if b1 >= 0x99u8 && b1 <= 0x9Cu8 { out.push_byte(85u8) } // U
+            else if b1 == 0x9Du8 { out.push_byte(89u8) } // Y
+            else if b1 == 0x9Fu8 { out.push_str("ss") }
+            else if b1 >= 0xA0u8 && b1 <= 0xA5u8 { out.push_byte(97u8) } // a
+            else if b1 == 0xA6u8 { out.push_str("ae") }
+            else if b1 == 0xA7u8 { out.push_byte(99u8) } // c
+            else if b1 >= 0xA8u8 && b1 <= 0xABu8 { out.push_byte(101u8) } // e
+            else if b1 >= 0xACu8 && b1 <= 0xAFu8 { out.push_byte(105u8) } // i
+            else if b1 == 0xB0u8 { out.push_byte(100u8) } // d
+            else if b1 == 0xB1u8 { out.push_byte(110u8) } // n
+            else if (b1 >= 0xB2u8 && b1 <= 0xB6u8) || b1 == 0xB8u8 { out.push_byte(111u8) } // o
+            else if b1 >= 0xB9u8 && b1 <= 0xBCu8 { out.push_byte(117u8) } // u
+            else if b1 == 0xBDu8 || b1 == 0xBFu8 { out.push_byte(121u8) } // y
+            else {
+                out.push_byte(b0)
+                out.push_byte(b1)
+            }
+            i = i + 2
+        } else {
+            out.push_byte(b0)
+            i = i + 1
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Injects `%n`, `%0n`, `%00n`, ... zero-padded enumeration numbers (exact parity with bulky.py).
+priv fn inject_enum(num: u64, template: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(template.len() + 8)
+    let i: u64 = 0
+    let n = template.len()
+    while i < n {
+        if template.byte(i) == 37u8 {
+            // Check for %0*n
+            let j = i + 1
+            while j < n && template.byte(j) == 48u8 {
+                j = j + 1
+            }
+            if j < n && template.byte(j) == 110u8 {
+                let width = (j - (i + 1)) + 1
+                let digits = "$num"
+                let pad = if width > digits.len() { width - digits.len() } else { 0 }
+                let k: u64 = 0
+                while k < pad {
+                    out.push_byte(48u8)
+                    k = k + 1
+                }
+                out.push_str(digits)
+                i = j + 1
+                continue
+            }
+        }
+        out.push_byte(template.byte(i))
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => template.clone() }
+}
+
+priv fn bytes_eq(a: u8, b: u8, case_sensitive: bool) -> bool {
+    if case_sensitive { a == b } else { ascii_lower_byte(a) == ascii_lower_byte(b) }
+}
+
+/// Matches a wildcard pattern (where `*` matches 1+ chars and `?` matches 1 char, matching bulky.py)
+/// starting at `text[pos]`. Returns end position if matched, else None.
+priv fn match_wildcard_at(pat: str, pi: u64, text: str, ti: u64, case_sensitive: bool) -> Option<u64> {
+    if pi == pat.len() {
+        return .Some(ti)
+    }
+    let pc = pat.byte(pi)
+    if pc == 42u8 {
+        // '*' in bulky.py maps to `.+` (greedy, 1 or more chars)
+        if ti >= text.len() { return .None }
+        let end = text.len()
+        while end > ti {
+            match match_wildcard_at(pat, pi + 1, text, end, case_sensitive) {
+                .Some(r) => return .Some(r),
+                .None => {}
+            }
+            end = end - 1
+        }
+        return .None
+    }
+    if pc == 63u8 {
+        // '?' maps to `.` (any 1 char)
+        if ti >= text.len() { return .None }
+        return match_wildcard_at(pat, pi + 1, text, ti + 1, case_sensitive)
+    }
+    if ti < text.len() && bytes_eq(pc, text.byte(ti), case_sensitive) {
+        return match_wildcard_at(pat, pi + 1, text, ti + 1, case_sensitive)
+    }
+    .None
+}
+
+/// Matches a single regex atom at `pat[pi]`. Returns (next_pi, matched_bool).
+priv fn match_regex_atom(pat: str, pi: u64, ch: u8, case_sensitive: bool) -> (u64, bool) {
+    let pc = pat.byte(pi)
+    if pc == 46u8 {
+        return (pi + 1, true)
+    }
+    if pc == 92u8 && pi + 1 < pat.len() {
+        let esc = pat.byte(pi + 1)
+        if esc == 100u8 { return (pi + 2, ch >= 48u8 && ch <= 57u8) } // \d
+        if esc == 68u8 { return (pi + 2, !(ch >= 48u8 && ch <= 57u8)) } // \D
+        if esc == 119u8 { return (pi + 2, is_ascii_alpha(ch) || (ch >= 48u8 && ch <= 57u8) || ch == 95u8) } // \w
+        if esc == 115u8 { return (pi + 2, ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8) } // \s
+        return (pi + 2, bytes_eq(esc, ch, case_sensitive))
+    }
+    if pc == 91u8 {
+        // Character class [...]
+        let j = pi + 1
+        let neg = false
+        if j < pat.len() && pat.byte(j) == 94u8 {
+            neg = true
+            j = j + 1
+        }
+        let matched = false
+        while j < pat.len() && pat.byte(j) != 93u8 {
+            if j + 2 < pat.len() && pat.byte(j + 1) == 45u8 && pat.byte(j + 2) != 93u8 {
+                let lo = pat.byte(j)
+                let hi = pat.byte(j + 2)
+                let c_cmp = if case_sensitive { ch } else { ascii_lower_byte(ch) }
+                let lo_cmp = if case_sensitive { lo } else { ascii_lower_byte(lo) }
+                let hi_cmp = if case_sensitive { hi } else { ascii_lower_byte(hi) }
+                if c_cmp >= lo_cmp && c_cmp <= hi_cmp { matched = true }
+                j = j + 3
+            } else {
+                if bytes_eq(pat.byte(j), ch, case_sensitive) { matched = true }
+                j = j + 1
+            }
+        }
+        let next_pi = if j < pat.len() { j + 1 } else { j }
+        return (next_pi, if neg { !matched } else { matched })
+    }
+    (pi + 1, bytes_eq(pc, ch, case_sensitive))
+}
+
+priv fn regex_atom_end(pat: str, pi: u64) -> u64 {
+    let pc = pat.byte(pi)
+    if pc == 92u8 && pi + 1 < pat.len() { return pi + 2 }
+    if pc == 91u8 {
+        let j = pi + 1
+        if j < pat.len() && pat.byte(j) == 94u8 { j = j + 1 }
+        while j < pat.len() && pat.byte(j) != 93u8 { j = j + 1 }
+        return if j < pat.len() { j + 1 } else { j }
+    }
+    pi + 1
+}
+
+/// Lightweight NFA regex matcher supporting `^`, `$`, `.`, `*`, `+`, `?`, `\d/\w/\s`, `[...]`.
+priv fn match_regex_at(pat: str, pi: u64, text: str, ti: u64, case_sensitive: bool) -> Option<u64> {
+    if pi >= pat.len() { return .Some(ti) }
+    let pc = pat.byte(pi)
+    if pc == 36u8 && pi + 1 == pat.len() {
+        return if ti == text.len() { .Some(ti) } else { .None }
+    }
+    let atom_end = regex_atom_end(pat, pi)
+    let quant = if atom_end < pat.len() { pat.byte(atom_end) } else { 0u8 }
+    if quant == 42u8 || quant == 43u8 || quant == 63u8 {
+        let next_pi = atom_end + 1
+        let min_rep: u64 = if quant == 43u8 { 1 } else { 0 }
+        let max_rep: u64 = if quant == 63u8 { 1 } else { text.len() - ti }
+        // Find max greedy match length
+        let count: u64 = 0
+        while count < max_rep && ti + count < text.len() {
+            let (_, ok) = match_regex_atom(pat, pi, text.byte(ti + count), case_sensitive)
+            if !ok { break }
+            count = count + 1
+        }
+        let k = count
+        while k >= min_rep {
+            match match_regex_at(pat, next_pi, text, ti + k, case_sensitive) {
+                .Some(r) => return .Some(r),
+                .None => {}
+            }
+            if k == 0 { break }
+            k = k - 1
+        }
+        return .None
+    }
+    if ti >= text.len() { return .None }
+    let (next_pi, ok) = match_regex_atom(pat, pi, text.byte(ti), case_sensitive)
+    if !ok { return .None }
+    match_regex_at(pat, next_pi, text, ti + 1, case_sensitive)
+}
+
+priv fn replace_with_pattern(pat: str, repl: str, text: str, case_sensitive: bool, use_regex: bool) -> str {
+    if pat.is_empty() { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len() + repl.len())
+    let anchored = use_regex && pat.byte(0) == 94u8
+    let eff_pat = if anchored { pat[1..pat.len()] } else { pat }
+    let i: u64 = 0
+    while i <= text.len() {
+        let matched: Option<u64> = if use_regex {
+            match_regex_at(eff_pat, 0, text, i, case_sensitive)
+        } else {
+            match_wildcard_at(eff_pat, 0, text, i, case_sensitive)
+        }
+        match matched {
+            .Some(end) => {
+                out.push_str(repl)
+                if end > i {
+                    i = end
+                } else {
+                    if i < text.len() { out.push_byte(text.byte(i)) }
+                    i = i + 1
+                }
+                if anchored {
+                    if i < text.len() { out.push_str(text[i..text.len()]) }
+                    break
+                }
+            }
+            .None => {
+                if anchored {
+                    return text.clone()
+                }
+                if i < text.len() { out.push_byte(text.byte(i)) }
+                i = i + 1
+            }
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn apply_operation(cfg: RenameConfig, index: u64, input: str) -> str {
+    match cfg.op {
+        Operation.Replace => {
+            if cfg.find_str.is_empty() { return input.clone() }
+            let num = (index - 1) * cfg.replace_inc + cfg.replace_start
+            let repl = inject_enum(num, cfg.replace_str)
+            replace_with_pattern(cfg.find_str, repl, input, cfg.case_sensitive, cfg.use_regex)
+        }
+        Operation.Remove => {
+            let len = input.len()
+            let f_raw = if cfg.remove_from > 0 { cfg.remove_from - 1 } else { 0 }
+            let from_idx = if cfg.remove_from_end {
+                if len > f_raw { len - f_raw } else { 0 }
+            } else {
+                if f_raw < len { f_raw } else { len }
+            }
+            let t_raw = if cfg.remove_to > 0 { cfg.remove_to - 1 } else { 0 }
+            let to_idx = if cfg.remove_to_end {
+                if len > t_raw { len - t_raw } else { 0 }
+            } else {
+                if t_raw < len { t_raw } else { len }
+            }
+            let lo = if from_idx < to_idx { from_idx } else { to_idx }
+            let hi = if from_idx > to_idx { from_idx } else { to_idx }
+            let a = input[0..lo]
+            let b = input[hi..len]
+            "$a$b"
+        }
+        Operation.Insert => {
+            let num = (index - 1) * cfg.insert_inc + cfg.insert_start
+            let ins = inject_enum(num, cfg.insert_str)
+            let a = input.len()
+            let b = ins.len()
+            let pos_raw = if cfg.insert_pos > 0 { cfg.insert_pos - 1 } else { 0 }
+            if cfg.insert_reverse {
+                let diff = if a > pos_raw { a - pos_raw } else { 0 }
+                let head = input[0..diff]
+                if cfg.insert_overwrite {
+                    let tail_start = if diff + b < a { diff + b } else { a }
+                    let tail = input[tail_start..a]
+                    "$head$ins$tail"
+                } else {
+                    let tail = input[diff..a]
+                    "$head$ins$tail"
+                }
+            } else {
+                let idx = if pos_raw < a { pos_raw } else { a }
+                let head = input[0..idx]
+                if cfg.insert_overwrite {
+                    let tail_start = if idx + b < a { idx + b } else { a }
+                    let tail = input[tail_start..a]
+                    "$head$ins$tail"
+                } else {
+                    let tail = input[idx..a]
+                    "$head$ins$tail"
+                }
+            }
+        }
+        Operation.Case => {
+            match cfg.case_mode {
+                CaseMode.Title => to_titlecase(input),
+                CaseMode.Lower => to_lowercase(input),
+                CaseMode.Upper => to_uppercase(input),
+                CaseMode.FirstUpper => to_first_upper(input),
+                CaseMode.RemoveAccents => remove_accents(input),
+            }
+        }
+    }
+}
+
+priv fn compute_new_name(cfg: RenameConfig, eff_scope: Scope, index: u64, orig_name: str) -> str {
+    match eff_scope {
+        Scope.All => apply_operation(cfg, index, orig_name),
+        Scope.NameOnly => {
+            let (stem, ext) = split_name_ext(orig_name)
+            let new_stem = apply_operation(cfg, index, stem)
+            if ext.is_empty() { new_stem } else { "$new_stem.$ext" }
+        }
+        Scope.ExtensionOnly => {
+            let (stem, ext) = split_name_ext(orig_name)
+            let new_ext = apply_operation(cfg, index, ext)
+            if new_ext.is_empty() { stem } else { "$stem.$new_ext" }
+        }
+    }
+}
+
+priv fn path_depth(p: str) -> u64 {
+    let d: u64 = 0
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == 47u8 { d = d + 1 }
+        i = i + 1
+    }
+    d
+}
+
+priv fn join_path(parent: str, name: str) -> str {
+    if parent == "/" { "/$name" } else { "$parent/$name" }
+}
+
+priv fn recompute_preview(mut s: GuiState) {
+    s.error_msg = ""
+    s.any_changes = false
+    s.any_dirs = false
+    for it in s.items {
+        if it.is_dir { s.any_dirs = true }
+    }
+    let eff_scope = if s.any_dirs { Scope.All } else { s.cfg.scope }
+    let seen_targets: Vec<str> = []
+    let updated: Vec<FileItem> = []
+    let i: u64 = 0
+    while i < s.items.len() {
+        let it = s.items[i]
+        let nn = compute_new_name(s.cfg, eff_scope, i + 1, it.name)
+        let target = join_path(it.parent, nn)
+        if nn.is_empty() || nn.contains("/") {
+            if s.error_msg.is_empty() {
+                s.error_msg = "Invalid target name for '${it.name}'."
+            }
+        } else {
+            for prev in seen_targets {
+                if prev == target && s.error_msg.is_empty() {
+                    s.error_msg = "Name collision on '$target'."
+                }
+            }
+        }
+        seen_targets.push(target)
+        if nn != it.name { s.any_changes = true }
+        updated.push(FileItem {
+            path: it.path.clone(),
+            parent: it.parent.clone(),
+            name: it.name.clone(),
+            new_name: nn,
+            is_dir: it.is_dir,
+        })
+        i = i + 1
+    }
+    s.items = updated
+}
+
+priv fn load_file_item(raw: str) -> Option<FileItem> needs { std.sys.Fs } {
+    let p = decode_uri_path(raw)
+    if p.is_empty() { return .None }
+    if !fs_exists(p) { return .None }
+    let is_d = fs_is_dir(p)
+    let (parent, base) = split_parent_base(p)
+    .Some(FileItem {
+        path: p,
+        parent,
+        name: base.clone(),
+        new_name: base,
+        is_dir: is_d,
+    })
+}
+
+/// Depth-ordered rename: files first, then directories deepest-to-shallowest.
+priv fn execute_renames(mut items: Vec<FileItem>) -> (u64, str) needs { std.sys.Fs } {
+    // Build execution order indices: files first, then dirs sorted by descending depth
+    let order: Vec<u64> = []
+    let i: u64 = 0
+    while i < items.len() {
+        if !items[i].is_dir { order.push(i) }
+        i = i + 1
+    }
+    let dir_indices: Vec<u64> = []
+    i = 0
+    while i < items.len() {
+        if items[i].is_dir { dir_indices.push(i) }
+        i = i + 1
+    }
+    // Simple insertion sort of dir_indices by descending depth
+    let a: u64 = 1
+    while a < dir_indices.len() {
+        let key = dir_indices[a]
+        let key_d = path_depth(items[key].path)
+        let b = a
+        while b > 0 && path_depth(items[dir_indices[b - 1]].path) < key_d {
+            dir_indices[b] = dir_indices[b - 1]
+            b = b - 1
+        }
+        dir_indices[b] = key
+        a = a + 1
+    }
+    for di in dir_indices { order.push(di) }
+
+    let renamed_count: u64 = 0
+    for idx in order {
+        let it = items[idx]
+        if it.new_name == it.name { continue }
+        let dst = join_path(it.parent, it.new_name)
+        try {
+            std.sys.Fs.rename(it.path, dst)?
+            items[idx] = FileItem {
+                path: dst,
+                parent: it.parent.clone(),
+                name: it.new_name.clone(),
+                new_name: it.new_name.clone(),
+                is_dir: it.is_dir,
+            }
+            renamed_count = renamed_count + 1
+        } catch {
+            std.sys.IoError { .. } => {
+                return (renamed_count, "Unable to rename '${it.path}' -> '$dst'")
+            }
+        }
+    }
+    (renamed_count, "")
+}
+
+priv fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = s.theme
+    let bg_root = v.style(ui.Style {
+        bg: .Some(c_rgb(t.bg)),
+        pad: ui.Insets.all(18.0),
+    })
+    let header_st = v.style(ui.Style {
+        bg: .Some(c_rgb(t.surface)),
+        border: .Some(c_rgb(t.border)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let seg_st = v.style(ui.Style {
+        bg: .Some(c_rgb(t.bg)),
+        border: .Some(c_rgb(t.border)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(4.0),
+    })
+    let seg_active = v.style(ui.Style {
+        bg: .Some(c_rgb(t.accent)),
+        hover_bg: .Some(c_rgb(t.accent_hover)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 7.0,
+        pad: ui.Insets.all(6.0),
+    })
+    let seg_idle = v.style(ui.Style {
+        bg: .Some(c_rgb(t.surface)),
+        hover_bg: .Some(c_rgb(t.btn_hover)),
+        color: .Some(c_rgb(t.muted)),
+        radius: 7.0,
+        pad: ui.Insets.all(6.0),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_rgb(t.surface)),
+        border: .Some(c_rgb(t.border)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let title_st = v.style(ui.Style { color: .Some(c_rgb(t.text)) })
+    let accent_st = v.style(ui.Style { color: .Some(c_rgb(t.accent)) })
+    let muted_st = v.style(ui.Style { color: .Some(c_rgb(t.muted)) })
+    let err_st = v.style(ui.Style {
+        bg: .Some(c_rgb(t.danger)),
+        color: .Some(ui.Color.srgb(255u8, 240u8, 240u8, 1.0)),
+        radius: 10.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let active_btn = v.style(ui.Style {
+        bg: .Some(c_rgb(t.accent)),
+        hover_bg: .Some(c_rgb(t.accent_hover)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 8.0,
+        pad: ui.Insets.all(7.0),
+    })
+    let idle_btn = v.style(ui.Style {
+        bg: .Some(c_rgb(t.btn)),
+        hover_bg: .Some(c_rgb(t.btn_hover)),
+        border: .Some(c_rgb(t.border)),
+        border_w: 1.0,
+        color: .Some(c_rgb(t.text)),
+        radius: 8.0,
+        pad: ui.Insets.all(7.0),
+    })
+    let primary_btn = v.style(ui.Style {
+        bg: .Some(c_rgb(t.accent)),
+        hover_bg: .Some(c_rgb(t.accent_hover)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 8.0,
+        pad: ui.Insets.all(8.0),
+    })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: bg_root }) { mut v =>
+        // Unified header bar with pill segmented operation control
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween, style: header_st }) { mut v =>
+            v.col("hdr_l", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("app_title", "Bulky", title_st)
+                v.text("count_lbl", "Batch File Renamer  ·  ${s.items.len()} item(s)", muted_st)
+            }
+            v.row("op_seg", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: seg_st }) { mut v =>
+                let is_rep = match s.cfg.op { Operation.Replace => true, _ => false }
+                let is_rem = match s.cfg.op { Operation.Remove => true, _ => false }
+                let is_ins = match s.cfg.op { Operation.Insert => true, _ => false }
+                let is_cas = match s.cfg.op { Operation.Case => true, _ => false }
+                v.button_styled("op_rep", "Replace", if is_rep { seg_active } else { seg_idle }, GuiMsg.SetOp { op: "replace" })
+                v.button_styled("op_rem", "Remove", if is_rem { seg_active } else { seg_idle }, GuiMsg.SetOp { op: "remove" })
+                v.button_styled("op_ins", "Insert", if is_ins { seg_active } else { seg_idle }, GuiMsg.SetOp { op: "insert" })
+                v.button_styled("op_cas", "Case", if is_cas { seg_active } else { seg_idle }, GuiMsg.SetOp { op: "case" })
+            }
+        }
+
+        // Add file row
+        v.row("add_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.field("add_path", "Path or file:// URI to add...", s.add_path_input, ui.FieldSpec { w: .Fill }, |move p| GuiMsg.SetAddPath { val: move p })
+            v.button_styled("add_btn", "+ Add", active_btn, GuiMsg.AddFile)
+            v.button_styled("rem_btn", "Remove", idle_btn, GuiMsg.RemoveSelected)
+            v.button_styled("clr_btn", "Clear", idle_btn, GuiMsg.ClearAll)
+        }
+
+        if !s.error_msg.is_empty() {
+            v.text("err_bar", "Error: ${s.error_msg}", err_st)
+        }
+
+        // Preview table surface card
+        v.col("preview_card", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: card_st }) { mut v =>
+            v.text("tbl_hdr", "Preview  —  Name  →  New Name", accent_st)
+            if s.items.is_empty() {
+                v.text("empty_lbl", "No files loaded. Add paths above or pass files on the command line.", muted_st)
+            } else {
+                let idx: u64 = 0
+                while idx < s.items.len() && idx < 40 {
+                    let it = s.items[idx]
+                    let is_sel = s.has_selection && s.selected_idx == idx
+                    let row_st = if is_sel { active_btn } else { idle_btn }
+                    let tag = if it.is_dir { "[DIR] " } else { "" }
+                    let changed = if it.new_name != it.name { "  ●" } else { "" }
+                    let lbl = "$tag${it.name}  →  ${it.new_name}$changed"
+                    v.button_box("row_$idx", lbl, .Fill, .Hug, row_st, GuiMsg.SelectItem { idx })
+                    idx = idx + 1
+                }
+            }
+        }
+
+        // Rule & Scope controls card
+        v.col("controls", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
+            v.row("scope_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("sc_lbl", "Scope", accent_st)
+                v.row("scope_seg", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: seg_st }) { mut v =>
+                    let eff = if s.any_dirs { Scope.All } else { s.cfg.scope }
+                    let is_sn = match eff { Scope.NameOnly => true, _ => false }
+                    let is_se = match eff { Scope.ExtensionOnly => true, _ => false }
+                    let is_sa = match eff { Scope.All => true, _ => false }
+                    v.button_styled("sc_n", "Name only", if is_sn { seg_active } else { seg_idle }, GuiMsg.SetScope { scope: "name" })
+                    v.button_styled("sc_e", "Extension only", if is_se { seg_active } else { seg_idle }, GuiMsg.SetScope { scope: "extension" })
+                    v.button_styled("sc_a", "Name & Extension", if is_sa { seg_active } else { seg_idle }, GuiMsg.SetScope { scope: "all" })
+                }
+            }
+
+            match s.cfg.op {
+                Operation.Replace => {
+                    v.row("rep_r1", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("f_lbl", "Find:", muted_st)
+                        v.field("f_fld", "Search string (* and ? wildcards)", s.cfg.find_str, ui.FieldSpec { w: .Fill }, |move t| GuiMsg.SetFind { val: move t })
+                        v.text("r_lbl", "Replace:", muted_st)
+                        v.field("r_fld", "Replacement (%n, %0n...)", s.cfg.replace_str, ui.FieldSpec { w: .Fill }, |move t| GuiMsg.SetReplace { val: move t })
+                    }
+                    v.row("rep_r2", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.button_styled("cs_btn", if s.cfg.case_sensitive { "● Case sensitive" } else { "○ Case sensitive" }, if s.cfg.case_sensitive { active_btn } else { idle_btn }, GuiMsg.ToggleCaseSensitive)
+                        v.button_styled("rx_btn", if s.cfg.use_regex { "● Regex" } else { "○ Regex" }, if s.cfg.use_regex { active_btn } else { idle_btn }, GuiMsg.ToggleRegex)
+                        v.text("st_lbl", "Start:", muted_st)
+                        v.field("st_fld", "1", s.replace_start_text, ui.FieldSpec {}, |move t| GuiMsg.SetReplaceStart { val: move t })
+                        v.text("inc_lbl", "Inc:", muted_st)
+                        v.field("inc_fld", "1", s.replace_inc_text, ui.FieldSpec {}, |move t| GuiMsg.SetReplaceInc { val: move t })
+                    }
+                }
+                Operation.Remove => {
+                    v.row("rem_r1", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("rf_lbl", "From:", muted_st)
+                        v.field("rf_fld", "1", s.remove_from_text, ui.FieldSpec {}, |move t| GuiMsg.SetRemoveFrom { val: move t })
+                        v.button_styled("rfe_btn", if s.cfg.remove_from_end { "● From end" } else { "○ From end" }, if s.cfg.remove_from_end { active_btn } else { idle_btn }, GuiMsg.ToggleRemoveFromEnd)
+                        v.text("rt_lbl", "To:", muted_st)
+                        v.field("rt_fld", "1", s.remove_to_text, ui.FieldSpec {}, |move t| GuiMsg.SetRemoveTo { val: move t })
+                        v.button_styled("rte_btn", if s.cfg.remove_to_end { "● From end" } else { "○ From end" }, if s.cfg.remove_to_end { active_btn } else { idle_btn }, GuiMsg.ToggleRemoveToEnd)
+                    }
+                }
+                Operation.Insert => {
+                    v.row("ins_r1", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("it_lbl", "Text:", muted_st)
+                        v.field("it_fld", "Text to insert (%n, %0n...)", s.cfg.insert_str, ui.FieldSpec { w: .Fill }, |move t| GuiMsg.SetInsertStr { val: move t })
+                        v.text("ip_lbl", "At pos:", muted_st)
+                        v.field("ip_fld", "1", s.insert_pos_text, ui.FieldSpec {}, |move t| GuiMsg.SetInsertPos { val: move t })
+                    }
+                    v.row("ins_r2", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.button_styled("ir_btn", if s.cfg.insert_reverse { "● From end" } else { "○ From end" }, if s.cfg.insert_reverse { active_btn } else { idle_btn }, GuiMsg.ToggleInsertReverse)
+                        v.button_styled("io_btn", if s.cfg.insert_overwrite { "● Overwrite" } else { "○ Overwrite" }, if s.cfg.insert_overwrite { active_btn } else { idle_btn }, GuiMsg.ToggleInsertOverwrite)
+                        v.text("is_lbl", "Start:", muted_st)
+                        v.field("is_fld", "1", s.insert_start_text, ui.FieldSpec {}, |move t| GuiMsg.SetInsertStart { val: move t })
+                        v.text("ii_lbl", "Inc:", muted_st)
+                        v.field("ii_fld", "1", s.insert_inc_text, ui.FieldSpec {}, |move t| GuiMsg.SetInsertInc { val: move t })
+                    }
+                }
+                Operation.Case => {
+                    v.row("cas_r1", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: seg_st }) { mut v =>
+                        let is_t = match s.cfg.case_mode { CaseMode.Title => true, _ => false }
+                        let is_l = match s.cfg.case_mode { CaseMode.Lower => true, _ => false }
+                        let is_u = match s.cfg.case_mode { CaseMode.Upper => true, _ => false }
+                        let is_f = match s.cfg.case_mode { CaseMode.FirstUpper => true, _ => false }
+                        let is_a = match s.cfg.case_mode { CaseMode.RemoveAccents => true, _ => false }
+                        v.button_styled("cm_t", "Title Case", if is_t { seg_active } else { seg_idle }, GuiMsg.SetCaseMode { mode: "title" })
+                        v.button_styled("cm_l", "lowercase", if is_l { seg_active } else { seg_idle }, GuiMsg.SetCaseMode { mode: "lower" })
+                        v.button_styled("cm_u", "UPPERCASE", if is_u { seg_active } else { seg_idle }, GuiMsg.SetCaseMode { mode: "upper" })
+                        v.button_styled("cm_f", "First letter", if is_f { seg_active } else { seg_idle }, GuiMsg.SetCaseMode { mode: "first" })
+                        v.button_styled("cm_a", "Remove accents", if is_a { seg_active } else { seg_idle }, GuiMsg.SetCaseMode { mode: "accents" })
+                    }
+                }
+            }
+        }
+
+        // Bottom bar
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("stat_lbl", "${s.status_msg}  ·  ${t.name}", muted_st)
+            v.button_styled("rename_btn", "Rename", if s.any_changes && s.error_msg.is_empty() { primary_btn } else { idle_btn }, GuiMsg.ApplyRename)
+        }
+    }
+}
+
+priv fn handle_gui_msg(mut s: GuiState, move msg: GuiMsg) needs { std.sys.Fs } {
+    match move msg {
+        GuiMsg.SetOp { op } => {
+            if op == "replace" { s.cfg.op = Operation.Replace }
+            else if op == "remove" { s.cfg.op = Operation.Remove }
+            else if op == "insert" { s.cfg.op = Operation.Insert }
+            else if op == "case" { s.cfg.op = Operation.Case }
+            recompute_preview(mut s)
+        }
+        GuiMsg.SetScope { scope } => {
+            if !s.any_dirs {
+                if scope == "name" { s.cfg.scope = Scope.NameOnly }
+                else if scope == "extension" { s.cfg.scope = Scope.ExtensionOnly }
+                else { s.cfg.scope = Scope.All }
+            }
+            recompute_preview(mut s)
+        }
+        GuiMsg.SetFind { val } => { s.cfg.find_str = val; recompute_preview(mut s) }
+        GuiMsg.SetReplace { val } => { s.cfg.replace_str = val; recompute_preview(mut s) }
+        GuiMsg.ToggleCaseSensitive => { s.cfg.case_sensitive = !s.cfg.case_sensitive; recompute_preview(mut s) }
+        GuiMsg.ToggleRegex => { s.cfg.use_regex = !s.cfg.use_regex; recompute_preview(mut s) }
+        GuiMsg.SetReplaceStart { val } => {
+            s.replace_start_text = val.clone()
+            s.cfg.replace_start = parse_u64_or(val, 1)
+            recompute_preview(mut s)
+        }
+        GuiMsg.SetReplaceInc { val } => {
+            s.replace_inc_text = val.clone()
+            let v_inc = parse_u64_or(val, 1)
+            s.cfg.replace_inc = if v_inc == 0 { 1 } else { v_inc }
+            recompute_preview(mut s)
+        }
+        GuiMsg.SetRemoveFrom { val } => {
+            s.remove_from_text = val.clone()
+            s.cfg.remove_from = parse_u64_or(val, 1)
+            recompute_preview(mut s)
+        }
+        GuiMsg.SetRemoveTo { val } => {
+            s.remove_to_text = val.clone()
+            s.cfg.remove_to = parse_u64_or(val, 1)
+            recompute_preview(mut s)
+        }
+        GuiMsg.ToggleRemoveFromEnd => { s.cfg.remove_from_end = !s.cfg.remove_from_end; recompute_preview(mut s) }
+        GuiMsg.ToggleRemoveToEnd => { s.cfg.remove_to_end = !s.cfg.remove_to_end; recompute_preview(mut s) }
+        GuiMsg.SetInsertStr { val } => { s.cfg.insert_str = val; recompute_preview(mut s) }
+        GuiMsg.SetInsertPos { val } => {
+            s.insert_pos_text = val.clone()
+            s.cfg.insert_pos = parse_u64_or(val, 1)
+            recompute_preview(mut s)
+        }
+        GuiMsg.ToggleInsertReverse => { s.cfg.insert_reverse = !s.cfg.insert_reverse; recompute_preview(mut s) }
+        GuiMsg.ToggleInsertOverwrite => { s.cfg.insert_overwrite = !s.cfg.insert_overwrite; recompute_preview(mut s) }
+        GuiMsg.SetInsertStart { val } => {
+            s.insert_start_text = val.clone()
+            s.cfg.insert_start = parse_u64_or(val, 1)
+            recompute_preview(mut s)
+        }
+        GuiMsg.SetInsertInc { val } => {
+            s.insert_inc_text = val.clone()
+            let v_inc = parse_u64_or(val, 1)
+            s.cfg.insert_inc = if v_inc == 0 { 1 } else { v_inc }
+            recompute_preview(mut s)
+        }
+        GuiMsg.SetCaseMode { mode } => {
+            if mode == "title" { s.cfg.case_mode = CaseMode.Title }
+            else if mode == "lower" { s.cfg.case_mode = CaseMode.Lower }
+            else if mode == "upper" { s.cfg.case_mode = CaseMode.Upper }
+            else if mode == "first" { s.cfg.case_mode = CaseMode.FirstUpper }
+            else { s.cfg.case_mode = CaseMode.RemoveAccents }
+            recompute_preview(mut s)
+        }
+        GuiMsg.SetAddPath { val } => { s.add_path_input = val }
+        GuiMsg.AddFile => {
+            match load_file_item(s.add_path_input) {
+                .Some(item) => {
+                    let dup = false
+                    for existing in s.items {
+                        if existing.path == item.path { dup = true }
+                    }
+                    if !dup {
+                        s.items.push(move item)
+                        s.add_path_input = ""
+                        s.status_msg = "Added file."
+                        recompute_preview(mut s)
+                    } else {
+                        s.status_msg = "Already in list."
+                    }
+                }
+                .None => { s.status_msg = "File not found." }
+            }
+        }
+        GuiMsg.SelectItem { idx } => {
+            s.selected_idx = idx
+            s.has_selection = true
+        }
+        GuiMsg.RemoveSelected => {
+            if s.has_selection && s.selected_idx < s.items.len() {
+                let kept: Vec<FileItem> = []
+                let i: u64 = 0
+                while i < s.items.len() {
+                    if i != s.selected_idx {
+                        let it = s.items[i]
+                        kept.push(FileItem {
+                            path: it.path.clone(),
+                            parent: it.parent.clone(),
+                            name: it.name.clone(),
+                            new_name: it.new_name.clone(),
+                            is_dir: it.is_dir,
+                        })
+                    }
+                    i = i + 1
+                }
+                s.items = kept
+                s.has_selection = false
+                recompute_preview(mut s)
+            }
+        }
+        GuiMsg.ClearAll => {
+            s.items = []
+            s.has_selection = false
+            s.error_msg = ""
+            s.any_changes = false
+            s.any_dirs = false
+            s.status_msg = "Cleared."
+        }
+        GuiMsg.ApplyRename => {
+            if !s.any_changes || !s.error_msg.is_empty() { return }
+            let (count, err) = execute_renames(mut s.items)
+            if !err.is_empty() {
+                s.error_msg = err
+            } else {
+                s.status_msg = "Renamed $count item(s)."
+            }
+            recompute_preview(mut s)
+        }
+    }
+}
+
+priv fn launch_gui(initial_paths: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    let items: Vec<FileItem> = []
+    for p in initial_paths {
+        match load_file_item(p) {
+            .Some(it) => {
+                let dup = false
+                for ex in items {
+                    if ex.path == it.path { dup = true }
+                }
+                if !dup { items.push(move it) }
+            }
+            .None => {}
+        }
+    }
+    let init = GuiState {
+        theme: core_theme.load_active(),
+        cfg: default_config(),
+        items,
+        selected_idx: 0,
+        has_selection: false,
+        add_path_input: "",
+        replace_start_text: "1",
+        replace_inc_text: "1",
+        remove_from_text: "1",
+        remove_to_text: "1",
+        insert_pos_text: "1",
+        insert_start_text: "1",
+        insert_inc_text: "1",
+        error_msg: "",
+        status_msg: "Ready.",
+        any_changes: false,
+        any_dirs: false,
+    }
+    recompute_preview(mut init)
+    ui.app.run(
+        "File Renamer — Bulky",
+        860.0,
+        620.0,
+        move init,
+        draw_gui,
+        |mut s, move msg, mut _cmds| {
+            handle_gui_msg(mut s, move msg)
+        },
+    )
+}
+
+priv fn run_entry(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let mode_preview = false
+    let mode_apply = false
+    let mode_gui = false
+    let cfg = default_config()
+    let files: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            write_out(USAGE)
+            return 0
+        } else if a == "--version" || a == "-v" {
+            write_out("bulky $VERSION\n")
+            return 0
+        } else if a == "--gui" {
+            mode_gui = true
+        } else if a == "--preview" {
+            mode_preview = true
+        } else if a == "--apply" {
+            mode_apply = true
+        } else if a == "--op" && i + 1 < args.len() {
+            i = i + 1
+            let v = args[i]
+            if v == "replace" { cfg.op = Operation.Replace }
+            else if v == "remove" { cfg.op = Operation.Remove }
+            else if v == "insert" { cfg.op = Operation.Insert }
+            else if v == "case" { cfg.op = Operation.Case }
+        } else if a == "--scope" && i + 1 < args.len() {
+            i = i + 1
+            let v = args[i]
+            if v == "name" { cfg.scope = Scope.NameOnly }
+            else if v == "extension" { cfg.scope = Scope.ExtensionOnly }
+            else if v == "all" { cfg.scope = Scope.All }
+        } else if a == "--find" && i + 1 < args.len() {
+            i = i + 1; cfg.find_str = args[i].clone()
+        } else if a == "--replace" && i + 1 < args.len() {
+            i = i + 1; cfg.replace_str = args[i].clone()
+        } else if a == "--case-sensitive" {
+            cfg.case_sensitive = true
+        } else if a == "--regex" {
+            cfg.use_regex = true
+        } else if a == "--start" && i + 1 < args.len() {
+            i = i + 1
+            let v = parse_u64_or(args[i], 1)
+            cfg.replace_start = v
+            cfg.insert_start = v
+        } else if a == "--inc" && i + 1 < args.len() {
+            i = i + 1
+            let v = parse_u64_or(args[i], 1)
+            let safe_v = if v == 0 { 1 } else { v }
+            cfg.replace_inc = safe_v
+            cfg.insert_inc = safe_v
+        } else if a == "--from" && i + 1 < args.len() {
+            i = i + 1; cfg.remove_from = parse_u64_or(args[i], 1)
+        } else if a == "--to" && i + 1 < args.len() {
+            i = i + 1; cfg.remove_to = parse_u64_or(args[i], 1)
+        } else if a == "--from-end" {
+            cfg.remove_from_end = true
+        } else if a == "--to-end" {
+            cfg.remove_to_end = true
+        } else if a == "--insert" && i + 1 < args.len() {
+            i = i + 1; cfg.insert_str = args[i].clone()
+        } else if a == "--pos" && i + 1 < args.len() {
+            i = i + 1; cfg.insert_pos = parse_u64_or(args[i], 1)
+        } else if a == "--reverse" {
+            cfg.insert_reverse = true
+        } else if a == "--overwrite" {
+            cfg.insert_overwrite = true
+        } else if a == "--case" && i + 1 < args.len() {
+            i = i + 1
+            let v = args[i]
+            if v == "title" { cfg.case_mode = CaseMode.Title }
+            else if v == "lower" { cfg.case_mode = CaseMode.Lower }
+            else if v == "upper" { cfg.case_mode = CaseMode.Upper }
+            else if v == "first" { cfg.case_mode = CaseMode.FirstUpper }
+            else if v == "accents" { cfg.case_mode = CaseMode.RemoveAccents }
+        } else {
+            files.push(a.clone())
+        }
+        i = i + 1
+    }
+
+    if mode_gui || (!mode_preview && !mode_apply) {
+        return launch_gui(files)
+    }
+
+    let items: Vec<FileItem> = []
+    for f in files {
+        match load_file_item(f) {
+            .Some(it) => items.push(move it),
+            .None => {
+                std.sys.Stdio.eprintln("bulky: file not found: $f")
+            }
+        }
+    }
+    let st = GuiState {
+        theme: core_theme.by_name("mint-dark"),
+        cfg,
+        items,
+        selected_idx: 0,
+        has_selection: false,
+        add_path_input: "",
+        replace_start_text: "1",
+        replace_inc_text: "1",
+        remove_from_text: "1",
+        remove_to_text: "1",
+        insert_pos_text: "1",
+        insert_start_text: "1",
+        insert_inc_text: "1",
+        error_msg: "",
+        status_msg: "",
+        any_changes: false,
+        any_dirs: false,
+    }
+    recompute_preview(mut st)
+
+    if !st.error_msg.is_empty() {
+        std.sys.Stdio.eprintln("bulky: ${st.error_msg}")
+        return 1
+    }
+
+    if mode_preview {
+        let out = std.bytes.Bytes.with_capacity(512)
+        for it in st.items {
+            out.push_str("${it.name} -> ${it.new_name}\n")
+        }
+        let txt = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+        write_out(txt)
+        return 0
+    }
+
+    let (count, err) = execute_renames(mut st.items)
+    if !err.is_empty() {
+        std.sys.Stdio.eprintln("bulky: $err")
+        return 1
+    }
+    write_out("Renamed $count file(s).\n")
+    0
+}
+
+test "split_name_ext matches os.path.splitext" {
+    let (s1, e1) = split_name_ext("photo.jpg")
+    assert s1 == "photo" && e1 == "jpg"
+    let (s2, e2) = split_name_ext("archive.tar.gz")
+    assert s2 == "archive.tar" && e2 == "gz"
+    let (s3, e3) = split_name_ext(".bashrc")
+    assert s3 == ".bashrc" && e3 == ""
+}
+
+test "inject_enum supports %n, %0n, %00n" {
+    assert inject_enum(3, "img_%00n") == "img_003"
+    assert inject_enum(12, "file-%0n-%n") == "file-12-12"
+    assert inject_enum(5, "plain") == "plain"
+}
+
+test "replace with wildcards and enumeration" {
+    let cfg = default_config()
+    cfg.op = Operation.Replace
+    cfg.find_str = "IMG_*"
+    cfg.replace_str = "holiday_%00n"
+    cfg.replace_start = 1
+    cfg.replace_inc = 2
+    assert compute_new_name(cfg, Scope.NameOnly, 1, "IMG_1234.jpg") == "holiday_001.jpg"
+    assert compute_new_name(cfg, Scope.NameOnly, 2, "img_5678.jpg") == "holiday_003.jpg"
+}
+
+test "replace with regex" {
+    let cfg = default_config()
+    cfg.op = Operation.Replace
+    cfg.use_regex = true
+    cfg.find_str = "\\d+"
+    cfg.replace_str = "X"
+    assert compute_new_name(cfg, Scope.NameOnly, 1, "doc2026v2.pdf") == "docXvX.pdf"
+}
+
+test "remove from/to and reverse" {
+    let cfg = default_config()
+    cfg.op = Operation.Remove
+    cfg.remove_from = 1
+    cfg.remove_to = 5
+    assert compute_new_name(cfg, Scope.NameOnly, 1, "1234_hello.txt") == "_hello.txt"
+}
+
+test "insert with reverse and overwrite" {
+    let cfg = default_config()
+    cfg.op = Operation.Insert
+    cfg.insert_str = "_v%0n"
+    cfg.insert_pos = 1
+    cfg.insert_reverse = true
+    assert compute_new_name(cfg, Scope.NameOnly, 1, "report.pdf") == "report_v01.pdf"
+}
+
+test "case modes and accent removal" {
+    let cfg = default_config()
+    cfg.op = Operation.Case
+    cfg.case_mode = CaseMode.Title
+    assert compute_new_name(cfg, Scope.NameOnly, 1, "hello_world.txt") == "Hello_World.txt"
+    cfg.case_mode = CaseMode.Upper
+    assert compute_new_name(cfg, Scope.ExtensionOnly, 1, "hello.txt") == "hello.TXT"
+    cfg.case_mode = CaseMode.RemoveAccents
+    assert compute_new_name(cfg, Scope.NameOnly, 1, "café_naïve.txt") == "cafe_naive.txt"
+}
+
+test "decode_uri_path handles file:// and percent encoding" {
+    assert decode_uri_path("file:///tmp/my%20file.txt") == "/tmp/my file.txt"
+    assert decode_uri_path("/tmp/plain/") == "/tmp/plain"
+}

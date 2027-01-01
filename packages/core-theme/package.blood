@@ -1,0 +1,6 @@
+Package {
+    name: "core-theme"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Fs, .Env]
+}

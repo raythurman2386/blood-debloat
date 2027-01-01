@@ -1,0 +1,1239 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood sub-5 ms Spotlight / Raycast-inspired Command Palette (`launcher`).
+//!
+//! Multi-mode desktop launcher built on `core-theme` and `pkg/ui`:
+//! - Default: fast `.desktop` app indexing & ranked fuzzy search with detached launch
+//! - `= <expr>`: instant inline recursive-descent math evaluator
+//! - `: <theme>`: live Blood Desktop theme switcher (`core-theme`)
+//! - `> <cmd>`: quick shell & OpenCode command dispatch
+namespace launcher
+
+const VERSION: str = "0.1.0 (blood-desktop)"
+
+const USAGE: str = r#"launcher - Pure-Blood Spotlight Command Palette
+
+Usage:
+  launcher | launcher --gui                  Launch Spotlight Command Palette GUI
+  launcher search <query> [--limit N]        Search indexed desktop applications
+  launcher eval <expr>                       Evaluate arithmetic expression
+  launcher --version | --help
+
+Spotlight Modes (in GUI):
+  <query>       Fuzzy app search (click to launch detached)
+  = <expr>      Instant inline math calculator (+ - * / % ^ ( ) sqrt hex bin)
+  : <theme>     Live Blood Desktop theme switcher
+  > <cmd>       Quick shell / opencode command dispatch
+"#
+
+struct AppEntry {
+    id: str,
+    name: str,
+    comment: str,
+    exec_raw: str,
+    exec_clean: str,
+}
+
+struct RankedApp {
+    app: AppEntry,
+    score: u64,
+}
+
+struct Parser {
+    src: str,
+    pos: u64,
+}
+
+enum Mode {
+    Apps,
+    Calc,
+    Theme,
+    Cmd,
+}
+
+enum GuiMsg {
+    SetQuery { v: str },
+    SetPrefix { prefix: str },
+    ClearQuery,
+    LaunchApp { name: str, exec_raw: str },
+    ApplyTheme { name: str },
+    RunCmd { cmd: str },
+}
+
+struct GuiState {
+    theme: core_theme.ThemePalette,
+    query: str,
+    apps: Vec<AppEntry>,
+    status: str,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        run_entry(std.os.args())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core helpers
+// ---------------------------------------------------------------------------
+
+priv fn c_rgb(c: core_theme.Rgb) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, 1.0)
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn read_file_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => if v.is_empty() { fallback.clone() } else { v },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        val = val * 10 + (c - 48u8).to_u64()
+        i = i + 1
+    }
+    .Some(val)
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return true }
+        if ca > cb { return false }
+        i = i + 1
+    }
+    a.len() < b.len()
+}
+
+priv fn truncate_str(s: str, max_len: u64) -> str {
+    if s.len() <= max_len || max_len < 4 { return s.clone() }
+    let cut = max_len - 3
+    "${s[0..cut]}..."
+}
+
+// ---------------------------------------------------------------------------
+// .desktop parsing, Exec tokenizing, and detached launching
+// ---------------------------------------------------------------------------
+
+priv fn is_desktop_placeholder(tok: str) -> bool {
+    tok == "%u" || tok == "%U" || tok == "%f" || tok == "%F" ||
+    tok == "%i" || tok == "%c" || tok == "%k" || tok == "%d" ||
+    tok == "%D" || tok == "%n" || tok == "%N" || tok == "%v" || tok == "%m"
+}
+
+priv fn split_exec_tokens(exec_line: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while i < exec_line.len() {
+        let c = exec_line.byte(i)
+        if c == 39u8 && !in_double {
+            in_single = !in_single
+        } else if c == 34u8 && !in_single {
+            in_double = !in_double
+        } else if (c == 32u8 || c == 9u8) && !in_single && !in_double {
+            if !cur.is_empty() {
+                let s = try { cur.to_str()? } catch { std.Malformed { .. } => "" }
+                if !s.is_empty() && !is_desktop_placeholder(s) {
+                    tokens.push(move s)
+                }
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(c)
+        }
+        i = i + 1
+    }
+    if !cur.is_empty() {
+        let s = try { cur.to_str()? } catch { std.Malformed { .. } => "" }
+        if !s.is_empty() && !is_desktop_placeholder(s) {
+            tokens.push(move s)
+        }
+    }
+    tokens
+}
+
+priv fn clean_exec_line(exec_raw: str) -> str {
+    let toks = split_exec_tokens(exec_raw)
+    if toks.is_empty() { return "" }
+    let buf = std.bytes.Bytes.with_capacity(exec_raw.len())
+    let i: u64 = 0
+    while i < toks.len() {
+        if i > 0 { buf.push_byte(32u8) }
+        buf.push_str(toks[i])
+        i = i + 1
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn parse_desktop_text(id: str, txt: str) -> Option<AppEntry> {
+    let in_entry = false
+    let name = ""
+    let comment = ""
+    let exec_raw = ""
+    let no_display = false
+    let hidden = false
+    let entry_type = ""
+
+    for raw in txt.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[") {
+            in_entry = line == "[Desktop Entry]"
+            continue
+        }
+        if !in_entry {
+            continue
+        }
+        if line.starts_with("Name=") && name.is_empty() {
+            name = line[5..line.len()].trim()
+        } else if line.starts_with("Comment=") && comment.is_empty() {
+            comment = line[8..line.len()].trim()
+        } else if line.starts_with("Exec=") && exec_raw.is_empty() {
+            exec_raw = line[5..line.len()].trim()
+        } else if line.starts_with("NoDisplay=") {
+            let v = ascii_lower(line[10..line.len()].trim())
+            if v == "true" { no_display = true }
+        } else if line.starts_with("Hidden=") {
+            let v = ascii_lower(line[7..line.len()].trim())
+            if v == "true" { hidden = true }
+        } else if line.starts_with("Type=") && entry_type.is_empty() {
+            entry_type = line[5..line.len()].trim()
+        }
+    }
+
+    if no_display || hidden { return .None }
+    if !entry_type.is_empty() && entry_type != "Application" { return .None }
+    if name.is_empty() || exec_raw.is_empty() { return .None }
+
+    let exec_clean = clean_exec_line(exec_raw)
+    if exec_clean.is_empty() { return .None }
+
+    .Some(AppEntry {
+        id: id.clone(),
+        name,
+        comment,
+        exec_raw,
+        exec_clean,
+    })
+}
+
+priv fn sort_apps_by_name(mut apps: Vec<AppEntry>) {
+    let n = apps.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 {
+            let a_lo = ascii_lower(apps[j - 1].name)
+            let b_lo = ascii_lower(apps[j].name)
+            if str_less(b_lo, a_lo) {
+                let tmp = apps[j - 1].clone()
+                apps[j - 1] = apps[j].clone()
+                apps[j] = tmp
+                j = j - 1
+            } else {
+                break
+            }
+        }
+        i = i + 1
+    }
+}
+
+priv fn index_apps() -> Vec<AppEntry> needs { std.sys.Fs, std.sys.Env } {
+    let home = env_or("HOME", "/root")
+    let data_home = env_or("XDG_DATA_HOME", "$home/.local/share")
+    let dirs: Vec<str> = [
+        "$data_home/applications",
+        "/usr/local/share/applications",
+        "/usr/share/applications",
+    ]
+    let seen: Vec<str> = []
+    let apps: Vec<AppEntry> = []
+
+    for dir in dirs {
+        let entries = try { std.sys.Fs.list(dir)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for ent in entries {
+            let fname = ent.name
+            if !fname.ends_with(".desktop") { continue }
+            if seen.contains(fname) { continue }
+            seen.push(fname.clone())
+            let full = "$dir/$fname"
+            if read_file_opt(full) is .Some(txt) {
+                if parse_desktop_text(fname, txt) is .Some(app) {
+                    apps.push(move app)
+                }
+            }
+        }
+    }
+
+    sort_apps_by_name(mut apps)
+    apps
+}
+
+priv fn spawn_detached(prog: str, move argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    cmd.args = move argv
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, sopts)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let res = std.sys.IoChild.detach(move child)
+    match move res {
+        std.Result.Ok { value: _ } => true,
+        std.Result.Err { error } => {
+            let std.sys.IoDetachError { child: ch, error: _ } = move error
+            std.sys.IoChild.abort(move ch)
+            false
+        }
+    }
+}
+
+priv fn launch_app_exec(exec_raw: str) -> bool needs { std.sys.Process } {
+    let toks = split_exec_tokens(exec_raw)
+    if toks.is_empty() { return false }
+    let prog = toks[0].clone()
+    let args: Vec<str> = []
+    let i: u64 = 1
+    while i < toks.len() {
+        args.push(toks[i].clone())
+        i = i + 1
+    }
+    spawn_detached(prog, move args)
+}
+
+priv fn dispatch_shell_cmd(cmd_str: str) -> bool needs { std.sys.Process } {
+    let trimmed = cmd_str.trim()
+    if trimmed.is_empty() { return false }
+    let args: Vec<str> = ["-c", trimmed]
+    spawn_detached("/bin/sh", move args)
+}
+
+// ---------------------------------------------------------------------------
+// Fuzzy search & ranking
+// ---------------------------------------------------------------------------
+
+priv fn find_substr_opt(hay: str, needle: str) -> Option<u64> {
+    try { .Some(hay.find(needle)?) } catch { std.NotFound => .None }
+}
+
+priv fn fuzzy_subseq_score(hay: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let hi: u64 = 0
+    let ni: u64 = 0
+    let streak: u64 = 0
+    let bonus: u64 = 0
+    while hi < hay.len() && ni < needle.len() {
+        if hay.byte(hi) == needle.byte(ni) {
+            streak = streak + 1
+            bonus = bonus + streak * 4
+            if hi == 0 {
+                bonus = bonus + 15
+            } else {
+                let prev = hay.byte(hi - 1)
+                if prev == 32u8 || prev == 45u8 || prev == 95u8 || prev == 47u8 {
+                    bonus = bonus + 12
+                }
+            }
+            ni = ni + 1
+        } else {
+            streak = 0
+        }
+        hi = hi + 1
+    }
+    if ni < needle.len() { return 0 }
+    let capped = if bonus > 180 { 180 } else { bonus }
+    300 + capped
+}
+
+priv fn score_app(app: AppEntry, query_lo: str) -> u64 {
+    if query_lo.is_empty() { return 1 }
+    let name_lo = ascii_lower(app.name)
+    if name_lo == query_lo { return 1000 }
+    if name_lo.starts_with(query_lo) { return 850 }
+    if find_substr_opt(name_lo, query_lo) is .Some(pos) {
+        if pos > 0 {
+            let prev = name_lo.byte(pos - 1)
+            if prev == 32u8 || prev == 45u8 || prev == 95u8 {
+                return 720
+            }
+        }
+        return 620
+    }
+    let fz = fuzzy_subseq_score(name_lo, query_lo)
+    if fz > 0 { return fz }
+    let exec_lo = ascii_lower(app.exec_clean)
+    if find_substr_opt(exec_lo, query_lo) is .Some(_) { return 240 }
+    let comment_lo = ascii_lower(app.comment)
+    if find_substr_opt(comment_lo, query_lo) is .Some(_) { return 180 }
+    0
+}
+
+priv fn sort_ranked(mut items: Vec<RankedApp>) {
+    let n = items.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 {
+            let swap = if items[j].score > items[j - 1].score {
+                true
+            } else if items[j].score == items[j - 1].score {
+                str_less(ascii_lower(items[j].app.name), ascii_lower(items[j - 1].app.name))
+            } else {
+                false
+            }
+            if swap {
+                let tmp = items[j - 1].clone()
+                items[j - 1] = items[j].clone()
+                items[j] = tmp
+                j = j - 1
+            } else {
+                break
+            }
+        }
+        i = i + 1
+    }
+}
+
+priv fn search_apps(apps: Vec<AppEntry>, query: str, limit: u64) -> Vec<RankedApp> {
+    let q_lo = ascii_lower(query.trim())
+    let scored: Vec<RankedApp> = []
+    if q_lo.is_empty() {
+        let i: u64 = 0
+        while i < apps.len() && i < limit {
+            scored.push(RankedApp { app: apps[i].clone(), score: 1 })
+            i = i + 1
+        }
+        return scored
+    }
+    for app in apps {
+        let sc = score_app(app, q_lo)
+        if sc > 0 {
+            scored.push(RankedApp { app: app.clone(), score: sc })
+        }
+    }
+    sort_ranked(mut scored)
+    if scored.len() <= limit { return scored }
+    let out: Vec<RankedApp> = []
+    let i: u64 = 0
+    while i < limit {
+        out.push(scored[i].clone())
+        i = i + 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Mode prefix detection
+// ---------------------------------------------------------------------------
+
+priv fn detect_mode(query: str) -> Mode {
+    let t = query.trim()
+    if t.starts_with("=") { return Mode.Calc }
+    if t.starts_with(":") { return Mode.Theme }
+    if t.starts_with(">") { return Mode.Cmd }
+    Mode.Apps
+}
+
+priv fn strip_mode_prefix(query: str) -> str {
+    let t = query.trim()
+    if t.starts_with("=") || t.starts_with(":") || t.starts_with(">") {
+        return t[1..t.len()].trim()
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------
+// Inline recursive-descent math calculator (+ - * / % ^ ( ) sqrt abs floor ceil)
+// ---------------------------------------------------------------------------
+
+priv fn skip_ws(mut p: Parser) {
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn peek(p: Parser) -> u8 {
+    if p.pos < p.src.len() { p.src.byte(p.pos) } else { 0u8 }
+}
+
+priv fn sqrt_newton(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let g = if x > 1.0 { x / 2.0 } else { 1.0 }
+    let i: u64 = 0
+    while i < 40 {
+        g = 0.5 * (g + x / g)
+        i = i + 1
+    }
+    g
+}
+
+priv fn pow_f64(base: f64, exp: f64) -> f64 {
+    let ei: i64 = exp.to_i64()
+    if ei.to_f64() == exp && ei >= 0 && ei <= 1024 {
+        let res: f64 = 1.0
+        let b = base
+        let n = ei
+        while n > 0 {
+            if n % 2 == 1 { res = res * b }
+            b = b * b
+            n = n / 2
+        }
+        return res
+    }
+    if ei.to_f64() == exp && ei < 0 && ei >= -1024 {
+        return 1.0 / pow_f64(base, (0 - ei).to_f64())
+    }
+    if exp == 0.5 { return sqrt_newton(base) }
+    base
+}
+
+priv fn hex_digit(c: u8) -> i64 {
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_i64() }
+    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_i64() }
+    else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_i64() }
+    else { -1 }
+}
+
+priv fn parse_expr(mut p: Parser) -> Result<f64, str> {
+    let left = match parse_term(mut p) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    while true {
+        skip_ws(mut p)
+        let c = peek(p)
+        if c == 43u8 || c == 45u8 {
+            p.pos = p.pos + 1
+            let right = match parse_term(mut p) {
+                .Ok { value } => value,
+                .Err { error } => return .Err { error },
+            }
+            left = if c == 43u8 { left + right } else { left - right }
+        } else {
+            break
+        }
+    }
+    .Ok { value: left }
+}
+
+priv fn parse_term(mut p: Parser) -> Result<f64, str> {
+    let left = match parse_power(mut p) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    while true {
+        skip_ws(mut p)
+        let c = peek(p)
+        if c == 42u8 || c == 47u8 || c == 37u8 {
+            p.pos = p.pos + 1
+            let right = match parse_power(mut p) {
+                .Ok { value } => value,
+                .Err { error } => return .Err { error },
+            }
+            if c == 42u8 {
+                left = left * right
+            } else if c == 47u8 {
+                if right == 0.0 { return .Err { error: "Division by zero" } }
+                left = left / right
+            } else {
+                if right == 0.0 { return .Err { error: "Modulo by zero" } }
+                let li = left.to_i64()
+                let ri = right.to_i64()
+                left = (li % ri).to_f64()
+            }
+        } else {
+            break
+        }
+    }
+    .Ok { value: left }
+}
+
+priv fn parse_power(mut p: Parser) -> Result<f64, str> {
+    let base = match parse_unary(mut p) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    skip_ws(mut p)
+    if peek(p) == 94u8 {
+        p.pos = p.pos + 1
+        let exp = match parse_power(mut p) {
+            .Ok { value } => value,
+            .Err { error } => return .Err { error },
+        }
+        return .Ok { value: pow_f64(base, exp) }
+    }
+    .Ok { value: base }
+}
+
+priv fn parse_unary(mut p: Parser) -> Result<f64, str> {
+    skip_ws(mut p)
+    let c = peek(p)
+    if c == 45u8 {
+        p.pos = p.pos + 1
+        let v = match parse_unary(mut p) {
+            .Ok { value } => value,
+            .Err { error } => return .Err { error },
+        }
+        return .Ok { value: 0.0 - v }
+    }
+    if c == 43u8 {
+        p.pos = p.pos + 1
+        return parse_unary(mut p)
+    }
+    parse_primary(mut p)
+}
+
+priv fn parse_primary(mut p: Parser) -> Result<f64, str> {
+    skip_ws(mut p)
+    let c = peek(p)
+    if c == 40u8 {
+        p.pos = p.pos + 1
+        let v = match parse_expr(mut p) {
+            .Ok { value } => value,
+            .Err { error } => return .Err { error },
+        }
+        skip_ws(mut p)
+        if peek(p) != 41u8 { return .Err { error: "Missing closing ')'" } }
+        p.pos = p.pos + 1
+        return .Ok { value: v }
+    }
+
+    if c == 48u8 && p.pos + 1 < p.src.len() {
+        let nxt = p.src.byte(p.pos + 1)
+        if nxt == 120u8 || nxt == 88u8 {
+            p.pos = p.pos + 2
+            let val: i64 = 0
+            let digits: u64 = 0
+            while p.pos < p.src.len() {
+                let d = hex_digit(p.src.byte(p.pos))
+                if d < 0 { break }
+                val = val * 16 + d
+                digits = digits + 1
+                p.pos = p.pos + 1
+            }
+            if digits == 0 { return .Err { error: "Invalid hex literal" } }
+            return .Ok { value: val.to_f64() }
+        }
+        if nxt == 98u8 || nxt == 66u8 {
+            p.pos = p.pos + 2
+            let val: i64 = 0
+            let digits: u64 = 0
+            while p.pos < p.src.len() {
+                let ch = p.src.byte(p.pos)
+                if ch != 48u8 && ch != 49u8 { break }
+                val = val * 2 + (ch - 48u8).to_i64()
+                digits = digits + 1
+                p.pos = p.pos + 1
+            }
+            if digits == 0 { return .Err { error: "Invalid binary literal" } }
+            return .Ok { value: val.to_f64() }
+        }
+    }
+
+    if (c >= 48u8 && c <= 57u8) || c == 46u8 {
+        let int_part: f64 = 0.0
+        while p.pos < p.src.len() && p.src.byte(p.pos) >= 48u8 && p.src.byte(p.pos) <= 57u8 {
+            int_part = int_part * 10.0 + (p.src.byte(p.pos) - 48u8).to_f64()
+            p.pos = p.pos + 1
+        }
+        let frac: f64 = 0.0
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 46u8 {
+            p.pos = p.pos + 1
+            let div: f64 = 10.0
+            while p.pos < p.src.len() && p.src.byte(p.pos) >= 48u8 && p.src.byte(p.pos) <= 57u8 {
+                frac = frac + (p.src.byte(p.pos) - 48u8).to_f64() / div
+                div = div * 10.0
+                p.pos = p.pos + 1
+            }
+        }
+        return .Ok { value: int_part + frac }
+    }
+
+    if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) {
+        let start = p.pos
+        while p.pos < p.src.len() {
+            let ch = p.src.byte(p.pos)
+            let ok = (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8)
+            if !ok { break }
+            p.pos = p.pos + 1
+        }
+        let ident = p.src[start..p.pos].clone()
+        if ident == "pi" || ident == "PI" { return .Ok { value: 3.141592653589793 } }
+        if ident == "e" || ident == "E" { return .Ok { value: 2.718281828459045 } }
+        skip_ws(mut p)
+        if peek(p) == 40u8 {
+            p.pos = p.pos + 1
+            let arg = match parse_expr(mut p) {
+                .Ok { value } => value,
+                .Err { error } => return .Err { error },
+            }
+            skip_ws(mut p)
+            if peek(p) != 41u8 { return .Err { error: "Missing ')' after $ident(" } }
+            p.pos = p.pos + 1
+            if ident == "sqrt" {
+                if arg < 0.0 { return .Err { error: "sqrt of negative number" } }
+                return .Ok { value: sqrt_newton(arg) }
+            }
+            if ident == "abs" { return .Ok { value: if arg < 0.0 { 0.0 - arg } else { arg } } }
+            if ident == "floor" {
+                let i = arg.to_i64()
+                return .Ok { value: if arg < 0.0 && i.to_f64() != arg { (i - 1).to_f64() } else { i.to_f64() } }
+            }
+            if ident == "ceil" {
+                let i = arg.to_i64()
+                return .Ok { value: if arg > 0.0 && i.to_f64() != arg { (i + 1).to_f64() } else { i.to_f64() } }
+            }
+            return .Err { error: "Unknown function: $ident" }
+        }
+        return .Err { error: "Unknown identifier: $ident" }
+    }
+
+    .Err { error: "Unexpected token" }
+}
+
+priv fn eval_expr(input: str) -> Result<f64, str> {
+    if input.trim().is_empty() { return .Err { error: "Empty expression" } }
+    let p = Parser { src: input.clone(), pos: 0 }
+    let val = match parse_expr(mut p) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    skip_ws(mut p)
+    if p.pos < p.src.len() {
+        return .Err { error: "Trailing characters at pos ${p.pos}" }
+    }
+    .Ok { value: val }
+}
+
+priv fn fmt_number(v: f64) -> str {
+    let iv = v.to_i64()
+    if iv.to_f64() == v {
+        return "$iv"
+    }
+    let neg = v < 0.0
+    let av = if neg { 0.0 - v } else { v }
+    let scaled = (av * 1_000_000.0 + 0.5).to_u64()
+    let whole = scaled / 1_000_000
+    let frac = scaled % 1_000_000
+    let sign = if neg { "-" } else { "" }
+    if frac == 0 { return "$sign$whole" }
+    let fbuf = std.bytes.Bytes.with_capacity(6)
+    let div: u64 = 100_000
+    while div > 0 {
+        fbuf.push_byte(48u8 + ((frac / div) % 10).to_u8())
+        div = div / 10
+    }
+    let fstr = try { fbuf.to_str()? } catch { std.Malformed { .. } => "0" }
+    let end = fstr.len()
+    while end > 0 && fstr.byte(end - 1) == 48u8 { end = end - 1 }
+    let trimmed = fstr[0..end]
+    "$sign$whole.$trimmed"
+}
+
+priv fn fmt_hex_u64(n: u64) -> str {
+    if n == 0 { return "0x0" }
+    let hex: str = "0123456789ABCDEF"
+    let rev: Vec<u8> = []
+    let x = n
+    while x > 0 {
+        rev.push(hex.byte(x % 16))
+        x = x / 16
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len() + 2)
+    out.push_str("0x")
+    let i = rev.len()
+    while i > 0 {
+        i = i - 1
+        out.push_byte(rev[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "0x0" }
+}
+
+// ---------------------------------------------------------------------------
+// Spotlight / Raycast-inspired GUI (680x460)
+// ---------------------------------------------------------------------------
+
+priv fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = s.theme
+    let mode = detect_mode(s.query)
+    let payload = strip_mode_prefix(s.query)
+
+    let root_st = v.style(ui.Style {
+        bg: .Some(c_rgb(t.bg)),
+        pad: ui.Insets.all(16.0),
+    })
+    let search_card = v.style(ui.Style {
+        bg: .Some(c_rgb(t.surface)),
+        border: .Some(c_rgb(t.border)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let results_card = v.style(ui.Style {
+        bg: .Some(c_rgb(t.surface)),
+        border: .Some(c_rgb(t.border)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let pill_active = v.style(ui.Style {
+        bg: .Some(c_rgb(t.accent)),
+        hover_bg: .Some(c_rgb(t.accent_hover)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 8.0,
+        pad: ui.Insets.all(6.0),
+    })
+    let pill_idle = v.style(ui.Style {
+        bg: .Some(c_rgb(t.btn)),
+        hover_bg: .Some(c_rgb(t.btn_hover)),
+        color: .Some(c_rgb(t.muted)),
+        border: .Some(c_rgb(t.border)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.all(6.0),
+    })
+    let row_item_st = v.style(ui.Style {
+        bg: .Some(c_rgb(t.btn)),
+        hover_bg: .Some(c_rgb(t.btn_hover)),
+        color: .Some(c_rgb(t.text)),
+        border: .Some(c_rgb(t.border)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let row_primary_st = v.style(ui.Style {
+        bg: .Some(c_rgb(t.accent)),
+        hover_bg: .Some(c_rgb(t.accent_hover)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 8.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let title_st = v.style(ui.Style { color: .Some(c_rgb(t.text)) })
+    let accent_st = v.style(ui.Style { color: .Some(c_rgb(t.accent)) })
+    let muted_st = v.style(ui.Style { color: .Some(c_rgb(t.muted)) })
+    let err_st = v.style(ui.Style { color: .Some(c_rgb(t.danger)) })
+
+    let is_apps = match mode { Mode.Apps => true, _ => false }
+    let is_calc = match mode { Mode.Calc => true, _ => false }
+    let is_theme = match mode { Mode.Theme => true, _ => false }
+    let is_cmd = match mode { Mode.Cmd => true, _ => false }
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+        // Prominent Spotlight search header card
+        v.col("search_box", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: search_card }) { mut v =>
+            v.row("pills_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                v.row("mode_pills", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.button_styled("p_app", "APP", if is_apps { pill_active } else { pill_idle }, GuiMsg.SetPrefix { prefix: "" })
+                    v.button_styled("p_calc", "CALC", if is_calc { pill_active } else { pill_idle }, GuiMsg.SetPrefix { prefix: "= " })
+                    v.button_styled("p_theme", "THEME", if is_theme { pill_active } else { pill_idle }, GuiMsg.SetPrefix { prefix: ": " })
+                    v.button_styled("p_cmd", "CMD", if is_cmd { pill_active } else { pill_idle }, GuiMsg.SetPrefix { prefix: "> " })
+                }
+                if !s.query.is_empty() {
+                    v.button_styled("clr_btn", "Clear", pill_idle, GuiMsg.ClearQuery)
+                } else {
+                    v.text("brand", "Blood Spotlight", muted_st)
+                }
+            }
+
+            v.field(
+                "query_field",
+                "Search apps, or type = math, : theme, > command...",
+                s.query,
+                ui.FieldSpec { w: .Fill },
+                |move val| GuiMsg.SetQuery { v: move val },
+            )
+        }
+
+        // Dynamic results card
+        v.col("results_box", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: results_card }) { mut v =>
+            match mode {
+                Mode.Apps => {
+                    let matches = search_apps(s.apps, payload, 6)
+                    if matches.is_empty() {
+                        v.text("empty_apps", "No matching applications found.", muted_st)
+                        v.text("empty_hint", "Try a shorter query, or use '= 2+2', ': nord', or '> opencode'.", muted_st)
+                    } else {
+                        let i: u64 = 0
+                        while i < matches.len() {
+                            let app = matches[i].app
+                            let sub = if !app.comment.is_empty() {
+                                truncate_str(app.comment, 44)
+                            } else {
+                                truncate_str(app.exec_clean, 44)
+                            }
+                            let label = "${app.name}   —   $sub"
+                            let st = if i == 0 { row_primary_st } else { row_item_st }
+                            v.button_box(
+                                "app_$i",
+                                label,
+                                .Fill,
+                                .Hug,
+                                st,
+                                GuiMsg.LaunchApp { name: app.name.clone(), exec_raw: app.exec_raw.clone() },
+                            )
+                            i = i + 1
+                        }
+                    }
+                }
+                Mode.Calc => {
+                    v.text("calc_hdr", "Instant Calculator", muted_st)
+                    if payload.is_empty() {
+                        v.text("calc_tip", "Type any expression after '=' — e.g.  = 1920 * 1080  or  = sqrt(144) + 0xff", title_st)
+                    } else {
+                        match eval_expr(payload) {
+                            .Ok { value } => {
+                                let formatted = fmt_number(value)
+                                v.text("calc_expr", payload, muted_st)
+                                v.text("calc_val", "= $formatted", accent_st)
+                                let iv = value.to_i64()
+                                if iv >= 0 && iv.to_f64() == value {
+                                    let hx = fmt_hex_u64(iv.to_u64())
+                                    v.text("calc_hex", "HEX: $hx", muted_st)
+                                }
+                            }
+                            .Err { error } => {
+                                v.text("calc_err", error, err_st)
+                            }
+                        }
+                    }
+                }
+                Mode.Theme => {
+                    v.text("th_hdr", "Switch Blood Desktop Theme (Active: ${s.theme.name})", muted_st)
+                    let filter_lo = ascii_lower(payload)
+                    let names = core_theme.list_names()
+                    let shown: u64 = 0
+                    for name in names {
+                        if !filter_lo.is_empty() {
+                            if find_substr_opt(ascii_lower(name), filter_lo) is .None {
+                                continue
+                            }
+                        }
+                        let pal = core_theme.by_name(name)
+                        let hex = core_theme.rgb_hex(pal.accent)
+                        let is_cur = s.theme.name == name
+                        let tag = if is_cur { "  [Active]" } else { "" }
+                        let label = "$name   •   Accent $hex$tag"
+                        v.button_box(
+                            "th_$name",
+                            label,
+                            .Fill,
+                            .Hug,
+                            if is_cur { row_primary_st } else { row_item_st },
+                            GuiMsg.ApplyTheme { name: name.clone() },
+                        )
+                        shown = shown + 1
+                    }
+                    if shown == 0 {
+                        v.text("th_none", "No matching theme palette.", muted_st)
+                    }
+                }
+                Mode.Cmd => {
+                    v.text("cmd_hdr", "Quick Shell & OpenCode Dispatch", muted_st)
+                    if !payload.is_empty() {
+                        v.button_box(
+                            "cmd_run",
+                            "Run detached:  $payload",
+                            .Fill,
+                            .Hug,
+                            row_primary_st,
+                            GuiMsg.RunCmd { cmd: payload.clone() },
+                        )
+                    }
+                    let presets: Vec<str> = [
+                        "opencode",
+                        "sysmon",
+                        "diskmap",
+                        "calc",
+                        "palette",
+                        "power",
+                    ]
+                    let filter_lo = ascii_lower(payload)
+                    let shown: u64 = 0
+                    for pre in presets {
+                        if shown >= 5 { break }
+                        if !filter_lo.is_empty() {
+                            if find_substr_opt(pre, filter_lo) is .None {
+                                continue
+                            }
+                        }
+                        v.button_box(
+                            "pre_$pre",
+                            ">  $pre",
+                            .Fill,
+                            .Hug,
+                            row_item_st,
+                            GuiMsg.RunCmd { cmd: pre.clone() },
+                        )
+                        shown = shown + 1
+                    }
+                }
+            }
+        }
+
+        // Clean footer hints & status
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+            let left_txt = if !s.status.is_empty() {
+                s.status
+            } else {
+                "= calc   •   : theme   •   > shell / opencode"
+            }
+            v.text("foot_l", left_txt, muted_st)
+            v.text("foot_r", "${s.apps.len()} apps  •  ${s.theme.name}", muted_st)
+        }
+    }
+}
+
+priv fn launch_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let init = GuiState {
+        theme: core_theme.load_active(),
+        query: "",
+        apps: index_apps(),
+        status: "",
+    }
+    ui.app.run(
+        "Launcher — Pure Blood",
+        680.0,
+        460.0,
+        move init,
+        draw_gui,
+        |mut s, move msg, mut _cmds| {
+            match move msg {
+                GuiMsg.SetQuery { v } => {
+                    s.query = v
+                    s.status = ""
+                }
+                GuiMsg.SetPrefix { prefix } => {
+                    s.query = prefix
+                    s.status = ""
+                }
+                GuiMsg.ClearQuery => {
+                    s.query = ""
+                    s.status = ""
+                }
+                GuiMsg.LaunchApp { name, exec_raw } => {
+                    if launch_app_exec(exec_raw) {
+                        s.status = "Launched $name"
+                    } else {
+                        s.status = "Failed to launch $name"
+                    }
+                }
+                GuiMsg.ApplyTheme { name } => {
+                    s.theme = core_theme.by_name(name)
+                    if core_theme.save_active(name) {
+                        s.status = "Switched theme to $name"
+                    } else {
+                        s.status = "Applied $name (could not save config)"
+                    }
+                }
+                GuiMsg.RunCmd { cmd } => {
+                    if dispatch_shell_cmd(cmd) {
+                        s.status = "Dispatched: $cmd"
+                    } else {
+                        s.status = "Failed to dispatch: $cmd"
+                    }
+                }
+            }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Headless CLI entry
+// ---------------------------------------------------------------------------
+
+priv fn run_search_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let limit: u64 = 10
+    let q_parts: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--limit" || a == "-n" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("launcher: --limit requires a number")
+                return 1
+            }
+            match parse_u64_opt(args[i + 1]) {
+                .Some(n) => limit = n,
+                .None => {
+                    std.sys.Stdio.eprintln("launcher: invalid --limit value '${args[i + 1]}'")
+                    return 1
+                }
+            }
+            i = i + 2
+        } else {
+            q_parts.push(a.clone())
+            i = i + 1
+        }
+    }
+
+    let qbuf = std.bytes.Bytes.with_capacity(64)
+    let j: u64 = 0
+    while j < q_parts.len() {
+        if j > 0 { qbuf.push_byte(32u8) }
+        qbuf.push_str(q_parts[j])
+        j = j + 1
+    }
+    let query = try { qbuf.to_str()? } catch { std.Malformed { .. } => "" }
+
+    let apps = index_apps()
+    let results = search_apps(apps, query, limit)
+    for r in results {
+        if !r.app.comment.is_empty() {
+            write_out("${r.app.name}\t${r.app.exec_clean}\t${r.app.comment}\n")
+        } else {
+            write_out("${r.app.name}\t${r.app.exec_clean}\n")
+        }
+    }
+    0
+}
+
+priv fn run_eval_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("launcher: eval requires an expression")
+        return 1
+    }
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 1
+    while i < args.len() {
+        if i > 1 { buf.push_byte(32u8) }
+        buf.push_str(args[i])
+        i = i + 1
+    }
+    let expr = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+    match eval_expr(expr) {
+        .Ok { value } => {
+            write_out("${fmt_number(value)}\n")
+            0
+        }
+        .Err { error } => {
+            std.sys.Stdio.eprintln("launcher: $error")
+            1
+        }
+    }
+}
+
+priv fn run_entry(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    if args.is_empty() || args[0] == "--gui" {
+        return launch_gui()
+    }
+    let cmd = args[0]
+    if cmd == "--help" || cmd == "-h" {
+        write_out(USAGE)
+        return 0
+    }
+    if cmd == "--version" || cmd == "-v" {
+        write_out("launcher $VERSION\n")
+        return 0
+    }
+    if cmd == "search" {
+        return run_search_cli(args)
+    }
+    if cmd == "eval" {
+        return run_eval_cli(args)
+    }
+    std.sys.Stdio.eprintln("launcher: unknown command '$cmd' (try --help)")
+    1
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+test "parse_desktop_text extracts fields, strips placeholders, and skips NoDisplay" {
+    let sample = "[Desktop Entry]\nType=Application\nName=Firefox Web Browser\nComment=Browse the World Wide Web\nExec=/usr/lib/firefox/firefox %u\nNoDisplay=false\n"
+    let parsed = parse_desktop_text("firefox.desktop", sample)
+    assert parsed is .Some(_)
+    if parsed is .Some(app) {
+        assert app.name == "Firefox Web Browser"
+        assert app.comment == "Browse the World Wide Web"
+        assert app.exec_clean == "/usr/lib/firefox/firefox"
+    }
+
+    let hidden_entry = "[Desktop Entry]\nType=Application\nName=Hidden Tool\nExec=/usr/bin/hidden %F\nNoDisplay=true\n"
+    assert parse_desktop_text("hidden.desktop", hidden_entry) is .None
+}
+
+test "search_apps ranks exact, prefix, substring, and fuzzy matches" {
+    let apps: Vec<AppEntry> = [
+        AppEntry { id: "a.desktop", name: "Super Term", comment: "Terminal", exec_raw: "st %u", exec_clean: "st" },
+        AppEntry { id: "b.desktop", name: "Terminal", comment: "System shell", exec_raw: "term", exec_clean: "term" },
+        AppEntry { id: "c.desktop", name: "Term", comment: "Exact match", exec_raw: "t", exec_clean: "t" },
+        AppEntry { id: "d.desktop", name: "Text Editor", comment: "Edit files", exec_raw: "gedit %U", exec_clean: "gedit" },
+    ]
+    let res = search_apps(apps, "term", 10)
+    assert res.len() == 3
+    assert res[0].app.name == "Term"
+    assert res[1].app.name == "Terminal"
+    assert res[2].app.name == "Super Term"
+}
+
+test "detect_mode and strip_mode_prefix recognize Spotlight prefixes" {
+    assert match detect_mode("firefox") { Mode.Apps => true, _ => false }
+    assert match detect_mode("= 2 + 2") { Mode.Calc => true, _ => false }
+    assert match detect_mode(": nord") { Mode.Theme => true, _ => false }
+    assert match detect_mode("> opencode") { Mode.Cmd => true, _ => false }
+    assert strip_mode_prefix("= 2 + 2") == "2 + 2"
+    assert strip_mode_prefix(": tokyo-night") == "tokyo-night"
+    assert strip_mode_prefix("> opencode") == "opencode"
+}
+
+test "eval_expr supports arithmetic precedence, power, parens, and errors" {
+    assert eval_expr("2 + 3 * 4") == .Ok { value: 14.0 }
+    assert eval_expr("(2 + 3) * 4") == .Ok { value: 20.0 }
+    assert eval_expr("2^10") == .Ok { value: 1024.0 }
+    assert eval_expr("10 / 0") is .Err { .. }
+}

@@ -1,0 +1,835 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood native GUI + CLI drop-in replacement for Linux Mint's `thingy` (Library).
+//!
+//! Full parity with `/usr/lib/thingy/thingy.py` (395 lines Python/GTK/XApp):
+//! - Discovers installed supported apps (`xreader`, `libreoffice-calc`, `libreoffice-writer`,
+//!   `libreoffice-draw`, `libreoffice-impress`, `libreoffice-base`) from `.desktop` files
+//!   and reads their supported `MimeType=` lists.
+//! - Applies upstream `HIDDEN_MIMETYPES` (`libreoffice-writer` hides `text/plain`,
+//!   `libreoffice-draw` hides `application/pdf`).
+//! - Parses `~/.local/share/recently-used.xbel` in-process (sorted by `modified` desc)
+//!   and reads/updates XApp favorites (`org.x.apps.favorites`).
+//! - Supports Open (`xdg-open`), Open containing folder, Add/Remove favorites, Move to trash (`gio trash`).
+namespace thingy
+
+const VERSION: str = "0.2.0 (blood-debloat)"
+
+const USAGE: str = r#"thingy - native Blood Document Library GUI & CLI (replaces Python/GTK thingy)
+
+Usage:
+  thingy | thingy --gui                  Launch native Library desktop window
+  thingy list [--app ID] [--favorites]   List recent & favorite documents
+  thingy apps                            List detected supported apps
+  thingy open <PATH>                     Open document with default handler
+  thingy folder <PATH>                   Open containing folder
+  thingy fav <PATH>                      Add document to XApp favorites
+  thingy unfav <PATH>                    Remove document from XApp favorites
+  thingy trash <PATH>                    Move document to trash
+  thingy --version | --help
+"#
+
+struct AppEntry {
+    id: str,
+    name: str,
+    mimes: Vec<str>,
+}
+
+struct DocEntry {
+    path: str,
+    uri: str,
+    name: str,
+    mime: str,
+    modified: str,
+    is_favorite: bool,
+}
+
+enum GuiMsg {
+    SelectApp { app_id: str },
+    SearchChanged { query: str },
+    OpenDoc { path: str },
+    OpenFolder { path: str },
+    ToggleFav { uri: str, currently_fav: bool },
+    TrashDoc { uri: str },
+    Refresh,
+}
+
+struct GuiState {
+    theme: core_theme.ThemePalette,
+    apps: Vec<AppEntry>,
+    selected_app_id: str,
+    docs: Vec<DocEntry>,
+    search: str,
+    status_msg: str,
+}
+
+priv fn c_rgb(c: core_theme.Rgb) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, 1.0)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        run_entry(std.os.args())
+    }
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn fs_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { std.NotFound => .None }
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+priv fn env_or(key: str, fb: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => if v.is_empty() { fb.clone() } else { v },
+        .None => fb.clone(),
+    }
+}
+
+priv fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn hex_val(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { c - 48u8 }
+    else if c >= 65u8 && c <= 70u8 { c - 55u8 }
+    else if c >= 97u8 && c <= 102u8 { c - 87u8 }
+    else { 255u8 }
+}
+
+priv fn decode_file_uri(uri: str) -> str {
+    let body = if uri.starts_with("file://") { uri[7..uri.len()] } else { uri }
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let i: u64 = 0
+    while i < body.len() {
+        let c = body.byte(i)
+        if c == 37u8 && i + 2 < body.len() {
+            let hi = hex_val(body.byte(i + 1))
+            let lo = hex_val(body.byte(i + 2))
+            if hi != 255u8 && lo != 255u8 {
+                out.push_byte((hi * 16u8) + lo)
+                i = i + 3
+                continue
+            }
+        }
+        out.push_byte(c)
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => body.clone() }
+}
+
+priv fn encode_file_uri(path: str) -> str {
+    if path.starts_with("file://") { return path.clone() }
+    let hex: str = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(path.len() + 16)
+    out.push_str("file://")
+    let i: u64 = 0
+    while i < path.len() {
+        let c = path.byte(i)
+        let safe = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+                   (c >= 48u8 && c <= 57u8) || c == 47u8 || c == 45u8 ||
+                   c == 95u8 || c == 46u8 || c == 126u8
+        if safe {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((c / 16u8).to_u64()))
+            out.push_byte(hex.byte((c % 16u8).to_u64()))
+        }
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "file://$path" }
+}
+
+priv fn basename(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i = i - 1
+        if path.byte(i) == 47u8 { return path[i + 1..path.len()].clone() }
+    }
+    path.clone()
+}
+
+priv fn dirname(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i = i - 1
+        if path.byte(i) == 47u8 {
+            return if i == 0 { "/" } else { path[0..i].clone() }
+        }
+    }
+    "."
+}
+
+priv fn is_hidden_mime(app_id: str, mime: str) -> bool {
+    if app_id == "libreoffice-writer" && mime == "text/plain" { return true }
+    if app_id == "libreoffice-draw" && mime == "application/pdf" { return true }
+    false
+}
+
+priv fn parse_desktop_app(id: str, content: str) -> AppEntry {
+    let name = id.clone()
+    let mimes: Vec<str> = []
+    let in_entry = false
+    for raw in content.lines() {
+        let line = raw.trim()
+        if line == "[Desktop Entry]" {
+            in_entry = true
+            continue
+        }
+        if line.starts_with("[") {
+            in_entry = false
+            continue
+        }
+        if !in_entry { continue }
+        if line.starts_with("Name=") && name == id {
+            name = line[5..line.len()].trim().clone()
+        } else if line.starts_with("MimeType=") {
+            let val = line[9..line.len()].clone()
+            for m in val.split(";") {
+                let mt = m.trim()
+                if !mt.is_empty() { mimes.push(mt.clone()) }
+            }
+        }
+    }
+    AppEntry { id: id.clone(), name, mimes }
+}
+
+priv fn discover_supported_apps() -> Vec<AppEntry> needs { std.sys.Fs, std.sys.Env } {
+    let ids: Vec<str> = [
+        "xreader",
+        "libreoffice-calc",
+        "libreoffice-writer",
+        "libreoffice-draw",
+        "libreoffice-impress",
+        "libreoffice-base",
+    ]
+    let home = env_or("HOME", "/tmp")
+    let dirs: Vec<str> = [
+        "$home/.local/share/applications",
+        "/usr/local/share/applications",
+        "/usr/share/applications",
+    ]
+    let apps: Vec<AppEntry> = []
+    for id in ids {
+        for d in dirs {
+            let p = "$d/$id.desktop"
+            match read_opt(p) {
+                .Some(txt) => {
+                    apps.push(parse_desktop_app(id.clone(), txt))
+                    break
+                }
+                .None => {}
+            }
+        }
+    }
+    apps
+}
+
+priv fn extract_xml_attr(tag: str, attr: str) -> str {
+    let needle = "$attr=\""
+    match find_opt(tag, needle) {
+        .Some(pos) => {
+            let start = pos + needle.len()
+            let rest = tag[start..tag.len()].clone()
+            match find_opt(rest, "\"") {
+                .Some(end) => rest[0..end].clone(),
+                .None => "",
+            }
+        }
+        .None => "",
+    }
+}
+
+priv fn unescape_xml(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 38u8 {
+            let rem = s[i..s.len()]
+            if rem.starts_with("&amp;") { out.push_byte(38u8); i = i + 5; continue }
+            if rem.starts_with("&lt;") { out.push_byte(60u8); i = i + 4; continue }
+            if rem.starts_with("&gt;") { out.push_byte(62u8); i = i + 4; continue }
+            if rem.starts_with("&quot;") { out.push_byte(34u8); i = i + 6; continue }
+            if rem.starts_with("&apos;") { out.push_byte(39u8); i = i + 6; continue }
+        }
+        out.push_byte(s.byte(i))
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Parses XDG `recently-used.xbel` into DocEntry items (sorted newest-first).
+priv fn parse_xbel(xml: str) -> Vec<DocEntry> {
+    let docs: Vec<DocEntry> = []
+    let cur_href = ""
+    let cur_mod = ""
+    let cur_mime = ""
+    let in_bm = false
+
+    for raw in xml.lines() {
+        let line = raw.trim()
+        if line.starts_with("<bookmark ") {
+            cur_href = unescape_xml(extract_xml_attr(line, "href"))
+            cur_mod = extract_xml_attr(line, "modified")
+            cur_mime = ""
+            in_bm = true
+        } else if in_bm && line.contains("<mime:mime-type ") {
+            cur_mime = extract_xml_attr(line, "type")
+        } else if in_bm && line.starts_with("</bookmark>") {
+            if cur_href.starts_with("file://") && !cur_mime.is_empty() {
+                let p = decode_file_uri(cur_href)
+                docs.push(DocEntry {
+                    path: p.clone(),
+                    uri: cur_href.clone(),
+                    name: basename(p),
+                    mime: cur_mime.clone(),
+                    modified: cur_mod.clone(),
+                    is_favorite: false,
+                })
+            }
+            in_bm = false
+        }
+    }
+
+    // Sort by modified timestamp descending (ISO-8601 lexicographical)
+    let a: u64 = 1
+    while a < docs.len() {
+        let cur = docs[a]
+        let key = DocEntry {
+            path: cur.path.clone(),
+            uri: cur.uri.clone(),
+            name: cur.name.clone(),
+            mime: cur.mime.clone(),
+            modified: cur.modified.clone(),
+            is_favorite: cur.is_favorite,
+        }
+        let b = a
+        while b > 0 && docs[b - 1].modified < key.modified {
+            let prev = docs[b - 1]
+            docs[b] = DocEntry {
+                path: prev.path.clone(),
+                uri: prev.uri.clone(),
+                name: prev.name.clone(),
+                mime: prev.mime.clone(),
+                modified: prev.modified.clone(),
+                is_favorite: prev.is_favorite,
+            }
+            b = b - 1
+        }
+        docs[b] = key
+        a = a + 1
+    }
+    docs
+}
+
+/// Reads XApp favorites list from `gsettings get org.x.apps.favorites list`.
+/// Entries are formatted as `uri::mimetype`.
+priv fn read_xapp_favorites() -> Vec<(str, str)> needs { std.sys.Process } {
+    let out_list: Vec<(str, str)> = []
+    let cmd = std.sys.command("gsettings")
+    cmd.args = ["get", "org.x.apps.favorites", "list"]
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    let res = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return out_list,
+    }
+    let raw = res.stdout.trim()
+    // Parse GVariant string array: ['file:///a.pdf::application/pdf', ...]
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == 39u8 {
+            let start = i + 1
+            let j = start
+            while j < raw.len() && raw.byte(j) != 39u8 {
+                if raw.byte(j) == 92u8 && j + 1 < raw.len() { j = j + 2 } else { j = j + 1 }
+            }
+            let entry = raw[start..j].clone()
+            match find_opt(entry, "::") {
+                .Some(sep) => {
+                    let uri = entry[0..sep].clone()
+                    let mime = entry[sep + 2..entry.len()].clone()
+                    out_list.push((uri, mime))
+                }
+                .None => {
+                    if !entry.is_empty() { out_list.push((entry.clone(), "")) }
+                }
+            }
+            i = j + 1
+        } else {
+            i = i + 1
+        }
+    }
+    out_list
+}
+
+priv fn write_xapp_favorites(favs: Vec<(str, str)>) -> bool needs { std.sys.Process } {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    if favs.is_empty() {
+        buf.push_str("@as []")
+    } else {
+        buf.push_str("[")
+        let i: u64 = 0
+        while i < favs.len() {
+            if i > 0 { buf.push_str(", ") }
+            let (uri, mime) = favs[i]
+            buf.push_str("'$uri::$mime'")
+            i = i + 1
+        }
+        buf.push_str("]")
+    }
+    let val = try { buf.to_str()? } catch { std.Malformed { .. } => "@as []" }
+    let cmd = std.sys.command("gsettings")
+    cmd.args = ["set", "org.x.apps.favorites", "list", val]
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        out.status == std.sys.Exit.Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn mime_supported(mimes: Vec<str>, target: str) -> bool {
+    for m in mimes {
+        if m == target { return true }
+    }
+    false
+}
+
+priv fn load_documents(apps: Vec<AppEntry>, app_id: str, only_favs: bool) -> Vec<DocEntry> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let selected_mimes: Vec<str> = []
+    let match_all = app_id.is_empty() || app_id == "all"
+    for a in apps {
+        if match_all || a.id == app_id {
+            for m in a.mimes { selected_mimes.push(m.clone()) }
+        }
+    }
+
+    let result: Vec<DocEntry> = []
+    let seen: Vec<str> = []
+
+    // 1. Favorites first
+    let favs = read_xapp_favorites()
+    for (uri, mime) in favs {
+        if !uri.starts_with("file://") { continue }
+        let p = decode_file_uri(uri)
+        if !fs_exists(p) { continue }
+        if !mime.is_empty() {
+            if !selected_mimes.is_empty() && !mime_supported(selected_mimes, mime) { continue }
+            if !match_all && is_hidden_mime(app_id, mime) { continue }
+        }
+        let dup = false
+        for s in seen { if s == p { dup = true } }
+        if dup { continue }
+        seen.push(p.clone())
+        result.push(DocEntry {
+            path: p.clone(),
+            uri: uri.clone(),
+            name: basename(p),
+            mime: mime.clone(),
+            modified: "",
+            is_favorite: true,
+        })
+    }
+
+    if only_favs { return result }
+
+    // 2. Recent documents from ~/.local/share/recently-used.xbel
+    let home = env_or("HOME", "/tmp")
+    let data_home = env_or("XDG_DATA_HOME", "$home/.local/share")
+    let xbel_path = "$data_home/recently-used.xbel"
+    match read_opt(xbel_path) {
+        .Some(xml) => {
+            let recents = parse_xbel(xml)
+            for doc in recents {
+                if !selected_mimes.is_empty() && !mime_supported(selected_mimes, doc.mime) { continue }
+                if !match_all && is_hidden_mime(app_id, doc.mime) { continue }
+                if !fs_exists(doc.path) { continue }
+                let dup = false
+                for s in seen { if s == doc.path { dup = true } }
+                if dup { continue }
+                seen.push(doc.path.clone())
+                result.push(DocEntry {
+                    path: doc.path.clone(),
+                    uri: doc.uri.clone(),
+                    name: doc.name.clone(),
+                    mime: doc.mime.clone(),
+                    modified: doc.modified.clone(),
+                    is_favorite: doc.is_favorite,
+                })
+            }
+        }
+        .None => {}
+    }
+
+    result
+}
+
+priv fn spawn_detached(prog: str, move argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    cmd.args = move argv
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, sopts)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let res = std.sys.IoChild.detach(move child)
+    match move res {
+        std.Result.Ok { value: _ } => true,
+        std.Result.Err { error } => {
+            let std.sys.IoDetachError { child: ch, error: _ } = move error
+            std.sys.IoChild.abort(move ch)
+            false
+        }
+    }
+}
+
+priv fn guess_mime_from_ext(path: str) -> str {
+    let lo = ascii_lower(path)
+    if lo.ends_with(".pdf") { "application/pdf" }
+    else if lo.ends_with(".epub") { "application/epub+zip" }
+    else if lo.ends_with(".odt") { "application/vnd.oasis.opendocument.text" }
+    else if lo.ends_with(".docx") { "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }
+    else if lo.ends_with(".ods") { "application/vnd.oasis.opendocument.spreadsheet" }
+    else if lo.ends_with(".xlsx") { "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }
+    else if lo.ends_with(".odp") { "application/vnd.oasis.opendocument.presentation" }
+    else if lo.ends_with(".pptx") { "application/vnd.openxmlformats-officedocument.presentationml.presentation" }
+    else { "application/octet-stream" }
+}
+
+priv fn toggle_favorite(uri: str, add: bool) -> bool needs { std.sys.Process } {
+    let favs = read_xapp_favorites()
+    let updated: Vec<(str, str)> = []
+    let exists = false
+    for (u, m) in favs {
+        if u == uri {
+            exists = true
+            if add { updated.push((u.clone(), m.clone())) }
+        } else {
+            updated.push((u.clone(), m.clone()))
+        }
+    }
+    if add && !exists {
+        updated.push((uri.clone(), guess_mime_from_ext(decode_file_uri(uri))))
+    }
+    write_xapp_favorites(updated)
+}
+
+priv fn trash_uri(uri: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("gio")
+    cmd.args = ["trash", uri.clone()]
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        out.status == std.sys.Exit.Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = s.theme
+    let bg_root = v.style(ui.Style {
+        bg: .Some(c_rgb(t.bg)),
+        pad: ui.Insets.all(18.0),
+    })
+    let header_st = v.style(ui.Style {
+        bg: .Some(c_rgb(t.surface)),
+        border: .Some(c_rgb(t.border)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let seg_st = v.style(ui.Style {
+        bg: .Some(c_rgb(t.bg)),
+        border: .Some(c_rgb(t.border)),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(4.0),
+    })
+    let seg_active = v.style(ui.Style {
+        bg: .Some(c_rgb(t.accent)),
+        hover_bg: .Some(c_rgb(t.accent_hover)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 7.0,
+        pad: ui.Insets.all(6.0),
+    })
+    let seg_idle = v.style(ui.Style {
+        bg: .Some(c_rgb(t.surface)),
+        hover_bg: .Some(c_rgb(t.btn_hover)),
+        color: .Some(c_rgb(t.muted)),
+        radius: 7.0,
+        pad: ui.Insets.all(6.0),
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_rgb(t.surface)),
+        border: .Some(c_rgb(t.border)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(14.0),
+    })
+    let title_st = v.style(ui.Style { color: .Some(c_rgb(t.text)) })
+    let muted_st = v.style(ui.Style { color: .Some(c_rgb(t.muted)) })
+    let active_btn = v.style(ui.Style {
+        bg: .Some(c_rgb(t.accent)),
+        hover_bg: .Some(c_rgb(t.accent_hover)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 8.0,
+        pad: ui.Insets.all(7.0),
+    })
+    let idle_btn = v.style(ui.Style {
+        bg: .Some(c_rgb(t.btn)),
+        hover_bg: .Some(c_rgb(t.btn_hover)),
+        border: .Some(c_rgb(t.border)),
+        border_w: 1.0,
+        color: .Some(c_rgb(t.text)),
+        radius: 8.0,
+        pad: ui.Insets.all(7.0),
+    })
+    let danger_btn = v.style(ui.Style {
+        bg: .Some(c_rgb(t.danger)),
+        hover_bg: .Some(c_rgb(t.danger_hover)),
+        color: .Some(ui.Color.srgb(255u8, 240u8, 240u8, 1.0)),
+        radius: 8.0,
+        pad: ui.Insets.all(7.0),
+    })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: bg_root }) { mut v =>
+        // Unified header bar
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, justify: .SpaceBetween, style: header_st }) { mut v =>
+            v.col("hdr_l", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("title", "Library", title_st)
+                v.text("sub", "${s.docs.len()} documents", muted_st)
+            }
+            v.row("hdr_r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.field("search_fld", "Filter documents...", s.search, ui.FieldSpec { w: .Fill }, |move q| GuiMsg.SearchChanged { query: move q })
+                v.button_styled("ref_btn", "Refresh", idle_btn, GuiMsg.Refresh)
+            }
+        }
+
+        // Pill segmented app filter bar
+        v.row("app_tabs", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, style: seg_st }) { mut v =>
+            v.button_styled("tab_all", "All", if s.selected_app_id == "all" { seg_active } else { seg_idle }, GuiMsg.SelectApp { app_id: "all" })
+            for a in s.apps {
+                let is_cur = s.selected_app_id == a.id
+                v.button_styled("tab_${a.id}", a.name, if is_cur { seg_active } else { seg_idle }, GuiMsg.SelectApp { app_id: a.id.clone() })
+            }
+        }
+
+        // Document list surface card
+        v.col("doc_list", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: card_st }) { mut v =>
+            let q = ascii_lower(s.search)
+            let shown: u64 = 0
+            let idx: u64 = 0
+            while idx < s.docs.len() && shown < 30 {
+                let d = s.docs[idx]
+                let ok = q.is_empty() || ascii_lower(d.name).contains(q) || ascii_lower(d.path).contains(q)
+                if ok {
+                    let star = if d.is_favorite { "★ " } else { "" }
+                    v.row("doc_$idx", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.button_box("open_$idx", "$star${d.name}", .Fill, .Hug, idle_btn, GuiMsg.OpenDoc { path: d.path.clone() })
+                        v.button_styled("dir_$idx", "Folder", idle_btn, GuiMsg.OpenFolder { path: d.path.clone() })
+                        v.button_styled("fav_$idx", if d.is_favorite { "Unfav" } else { "Fav" }, if d.is_favorite { active_btn } else { idle_btn }, GuiMsg.ToggleFav { uri: d.uri.clone(), currently_fav: d.is_favorite })
+                        v.button_styled("tr_$idx", "Trash", danger_btn, GuiMsg.TrashDoc { uri: d.uri.clone() })
+                    }
+                    shown = shown + 1
+                }
+                idx = idx + 1
+            }
+            if shown == 0 {
+                v.text("empty_msg", "No recent or favorite documents found for this application.", muted_st)
+            }
+        }
+
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("status_lbl", s.status_msg, muted_st)
+            v.text("theme_lbl", t.name, muted_st)
+        }
+    }
+}
+
+priv fn launch_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let apps = discover_supported_apps()
+    let init_app = if apps.is_empty() { "all" } else { apps[0].id.clone() }
+    let docs = load_documents(apps, init_app, false)
+    let init = GuiState {
+        theme: core_theme.load_active(),
+        apps,
+        selected_app_id: init_app,
+        docs,
+        search: "",
+        status_msg: "Ready.",
+    }
+    ui.app.run(
+        "Library — Thingy",
+        860.0,
+        580.0,
+        move init,
+        draw_gui,
+        |mut s, move msg, mut _cmds| {
+            match move msg {
+                GuiMsg.SelectApp { app_id } => {
+                    s.selected_app_id = app_id.clone()
+                    s.docs = load_documents(s.apps, app_id, false)
+                    s.status_msg = "Loaded ${s.docs.len()} document(s)."
+                }
+                GuiMsg.SearchChanged { query } => { s.search = query }
+                GuiMsg.OpenDoc { path } => {
+                    let _ = spawn_detached("xdg-open", [path.clone()])
+                    s.status_msg = "Opened $path"
+                }
+                GuiMsg.OpenFolder { path } => {
+                    let dir = dirname(path)
+                    let _ = spawn_detached("xdg-open", [dir.clone()])
+                    s.status_msg = "Opened folder $dir"
+                }
+                GuiMsg.ToggleFav { uri, currently_fav } => {
+                    let _ = toggle_favorite(uri, !currently_fav)
+                    s.docs = load_documents(s.apps, s.selected_app_id, false)
+                    s.status_msg = if currently_fav { "Removed from favorites." } else { "Added to favorites." }
+                }
+                GuiMsg.TrashDoc { uri } => {
+                    if trash_uri(uri) {
+                        s.docs = load_documents(s.apps, s.selected_app_id, false)
+                        s.status_msg = "Moved to trash."
+                    } else {
+                        s.status_msg = "Failed to move to trash."
+                    }
+                }
+                GuiMsg.Refresh => {
+                    s.theme = core_theme.load_active()
+                    s.docs = load_documents(s.apps, s.selected_app_id, false)
+                    s.status_msg = "Refreshed (${s.docs.len()} documents)."
+                }
+            }
+        },
+    )
+}
+
+priv fn run_entry(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    if args.is_empty() || args[0] == "--gui" {
+        return launch_gui()
+    }
+    let cmd = args[0]
+    if cmd == "--help" || cmd == "-h" {
+        write_out(USAGE)
+        return 0
+    }
+    if cmd == "--version" || cmd == "-v" {
+        write_out("thingy $VERSION\n")
+        return 0
+    }
+    if cmd == "apps" {
+        let apps = discover_supported_apps()
+        for a in apps {
+            write_out("${a.id}\t${a.name}\t(${a.mimes.len()} mimetypes)\n")
+        }
+        return 0
+    }
+    if cmd == "list" {
+        let app_id = "all"
+        let only_favs = false
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--app" && i + 1 < args.len() {
+                i = i + 1
+                app_id = args[i].clone()
+            } else if args[i] == "--favorites" {
+                only_favs = true
+            }
+            i = i + 1
+        }
+        let apps = discover_supported_apps()
+        let docs = load_documents(apps, app_id, only_favs)
+        for d in docs {
+            let tag = if d.is_favorite { "[FAV] " } else { "      " }
+            write_out("$tag${d.name}\t${d.path}\n")
+        }
+        return 0
+    }
+    if cmd == "open" && args.len() >= 2 {
+        return if spawn_detached("xdg-open", [args[1].clone()]) { 0 } else { 1 }
+    }
+    if cmd == "folder" && args.len() >= 2 {
+        return if spawn_detached("xdg-open", [dirname(args[1])]) { 0 } else { 1 }
+    }
+    if cmd == "fav" && args.len() >= 2 {
+        return if toggle_favorite(encode_file_uri(args[1]), true) { 0 } else { 1 }
+    }
+    if cmd == "unfav" && args.len() >= 2 {
+        return if toggle_favorite(encode_file_uri(args[1]), false) { 0 } else { 1 }
+    }
+    if cmd == "trash" && args.len() >= 2 {
+        return if trash_uri(encode_file_uri(args[1])) { 0 } else { 1 }
+    }
+    write_out(USAGE)
+    1
+}
+
+test "parse_xbel extracts bookmarks and sorts newest first" {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xbel version="1.0">
+  <bookmark href="file:///home/u/old.pdf" modified="2025-01-01T10:00:00Z">
+    <info><metadata><mime:mime-type type="application/pdf"/></metadata></info>
+  </bookmark>
+  <bookmark href="file:///home/u/new%20doc.pdf" modified="2026-06-15T12:00:00Z">
+    <info><metadata><mime:mime-type type="application/pdf"/></metadata></info>
+  </bookmark>
+</xbel>"#
+    let docs = parse_xbel(xml)
+    assert docs.len() == 2
+    assert docs[0].name == "new doc.pdf"
+    assert docs[1].name == "old.pdf"
+}
+
+test "hidden mimetypes match upstream rules" {
+    assert is_hidden_mime("libreoffice-writer", "text/plain")
+    assert is_hidden_mime("libreoffice-draw", "application/pdf")
+    assert !is_hidden_mime("xreader", "application/pdf")
+}
+
+test "encode and decode file uri roundtrip" {
+    let uri = encode_file_uri("/home/user/My Book.pdf")
+    assert uri == "file:///home/user/My%20Book.pdf"
+    assert decode_file_uri(uri) == "/home/user/My Book.pdf"
+}

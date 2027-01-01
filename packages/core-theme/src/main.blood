@@ -1,0 +1,601 @@
+// SPDX-License-Identifier: MIT
+//! Shared Pure-Blood theme engine (`core-theme`) for the Blood Desktop Suite.
+//!
+//! Single source of truth at `~/.config/blood-desktop/theme.json` with 6 curated palettes:
+//! `mint-dark`, `crimson`, `tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `nord`.
+//! Includes macOS-inspired design tokens and pure-Blood config emitters for
+//! Hyprland, Niri, Ghostty, Kitty, and Alacritty.
+namespace core_theme
+
+/// macOS-inspired layout & geometry tokens (pure floats, zero UI dependency).
+pub const WINDOW_PAD: f32 = 20.0
+pub const CARD_PAD: f32 = 16.0
+pub const CARD_RADIUS: f32 = 12.0
+pub const PILL_RADIUS: f32 = 8.0
+pub const PILL_PAD: f32 = 8.0
+pub const PILL_PAD_X: f32 = 14.0
+pub const PILL_PAD_Y: f32 = 7.0
+pub const SECTION_GAP: f32 = 14.0
+pub const ITEM_GAP: f32 = 8.0
+pub const HAIRLINE_W: f32 = 1.0
+
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+pub struct ThemePalette {
+    pub name: str,
+    pub bg: Rgb,
+    pub surface: Rgb,
+    pub border: Rgb,
+    pub text: Rgb,
+    pub muted: Rgb,
+    pub accent: Rgb,
+    pub accent_hover: Rgb,
+    pub btn: Rgb,
+    pub btn_hover: Rgb,
+    pub danger: Rgb,
+    pub danger_hover: Rgb,
+    pub warn: Rgb,
+    pub info: Rgb,
+    // Additive macOS-clean design tokens
+    pub elevated: Rgb,
+    pub divider: Rgb,
+    pub accent_soft: Rgb,
+    pub on_accent: Rgb,
+}
+
+@derive(std.Json)
+struct ThemeConfig {
+    active: str,
+}
+
+pub fn list_names() -> Vec<str> {
+    [
+        "mint-dark",
+        "crimson",
+        "tokyo-night",
+        "catppuccin-mocha",
+        "gruvbox-dark",
+        "nord",
+    ]
+}
+
+pub fn by_name(name: str) -> ThemePalette {
+    if name == "crimson" {
+        return ThemePalette {
+            name: "crimson",
+            bg: Rgb { r: 18u8, g: 16u8, b: 20u8 },
+            surface: Rgb { r: 28u8, g: 24u8, b: 31u8 },
+            border: Rgb { r: 62u8, g: 44u8, b: 54u8 },
+            text: Rgb { r: 244u8, g: 238u8, b: 240u8 },
+            muted: Rgb { r: 168u8, g: 150u8, b: 158u8 },
+            accent: Rgb { r: 196u8, g: 38u8, b: 64u8 },
+            accent_hover: Rgb { r: 222u8, g: 52u8, b: 80u8 },
+            btn: Rgb { r: 44u8, g: 36u8, b: 46u8 },
+            btn_hover: Rgb { r: 62u8, g: 48u8, b: 62u8 },
+            danger: Rgb { r: 168u8, g: 34u8, b: 44u8 },
+            danger_hover: Rgb { r: 196u8, g: 44u8, b: 56u8 },
+            warn: Rgb { r: 224u8, g: 160u8, b: 64u8 },
+            info: Rgb { r: 86u8, g: 148u8, b: 214u8 },
+            elevated: Rgb { r: 39u8, g: 33u8, b: 44u8 },
+            divider: Rgb { r: 46u8, g: 35u8, b: 43u8 },
+            accent_soft: Rgb { r: 68u8, g: 24u8, b: 34u8 },
+            on_accent: Rgb { r: 255u8, g: 255u8, b: 255u8 },
+        }
+    }
+    if name == "tokyo-night" {
+        return ThemePalette {
+            name: "tokyo-night",
+            bg: Rgb { r: 26u8, g: 27u8, b: 38u8 },
+            surface: Rgb { r: 36u8, g: 40u8, b: 59u8 },
+            border: Rgb { r: 65u8, g: 72u8, b: 104u8 },
+            text: Rgb { r: 192u8, g: 202u8, b: 245u8 },
+            muted: Rgb { r: 120u8, g: 132u8, b: 170u8 },
+            accent: Rgb { r: 122u8, g: 162u8, b: 247u8 },
+            accent_hover: Rgb { r: 144u8, g: 180u8, b: 255u8 },
+            btn: Rgb { r: 47u8, g: 53u8, b: 77u8 },
+            btn_hover: Rgb { r: 64u8, g: 72u8, b: 102u8 },
+            danger: Rgb { r: 214u8, g: 78u8, b: 104u8 },
+            danger_hover: Rgb { r: 238u8, g: 96u8, b: 122u8 },
+            warn: Rgb { r: 224u8, g: 175u8, b: 104u8 },
+            info: Rgb { r: 125u8, g: 207u8, b: 255u8 },
+            elevated: Rgb { r: 47u8, g: 52u8, b: 76u8 },
+            divider: Rgb { r: 50u8, g: 56u8, b: 82u8 },
+            accent_soft: Rgb { r: 44u8, g: 58u8, b: 92u8 },
+            on_accent: Rgb { r: 20u8, g: 22u8, b: 32u8 },
+        }
+    }
+    if name == "catppuccin-mocha" {
+        return ThemePalette {
+            name: "catppuccin-mocha",
+            bg: Rgb { r: 30u8, g: 30u8, b: 46u8 },
+            surface: Rgb { r: 42u8, g: 42u8, b: 62u8 },
+            border: Rgb { r: 69u8, g: 71u8, b: 90u8 },
+            text: Rgb { r: 205u8, g: 214u8, b: 244u8 },
+            muted: Rgb { r: 147u8, g: 153u8, b: 178u8 },
+            accent: Rgb { r: 166u8, g: 124u8, b: 232u8 },
+            accent_hover: Rgb { r: 186u8, g: 148u8, b: 246u8 },
+            btn: Rgb { r: 49u8, g: 50u8, b: 68u8 },
+            btn_hover: Rgb { r: 69u8, g: 71u8, b: 90u8 },
+            danger: Rgb { r: 214u8, g: 88u8, b: 112u8 },
+            danger_hover: Rgb { r: 236u8, g: 108u8, b: 132u8 },
+            warn: Rgb { r: 249u8, g: 226u8, b: 175u8 },
+            info: Rgb { r: 137u8, g: 180u8, b: 250u8 },
+            elevated: Rgb { r: 54u8, g: 54u8, b: 78u8 },
+            divider: Rgb { r: 54u8, g: 56u8, b: 74u8 },
+            accent_soft: Rgb { r: 64u8, g: 50u8, b: 92u8 },
+            on_accent: Rgb { r: 24u8, g: 24u8, b: 37u8 },
+        }
+    }
+    if name == "gruvbox-dark" {
+        return ThemePalette {
+            name: "gruvbox-dark",
+            bg: Rgb { r: 40u8, g: 40u8, b: 40u8 },
+            surface: Rgb { r: 50u8, g: 48u8, b: 47u8 },
+            border: Rgb { r: 80u8, g: 73u8, b: 69u8 },
+            text: Rgb { r: 235u8, g: 219u8, b: 178u8 },
+            muted: Rgb { r: 168u8, g: 153u8, b: 132u8 },
+            accent: Rgb { r: 214u8, g: 93u8, b: 14u8 },
+            accent_hover: Rgb { r: 236u8, g: 114u8, b: 32u8 },
+            btn: Rgb { r: 60u8, g: 56u8, b: 54u8 },
+            btn_hover: Rgb { r: 80u8, g: 73u8, b: 69u8 },
+            danger: Rgb { r: 196u8, g: 52u8, b: 42u8 },
+            danger_hover: Rgb { r: 224u8, g: 68u8, b: 56u8 },
+            warn: Rgb { r: 215u8, g: 153u8, b: 33u8 },
+            info: Rgb { r: 69u8, g: 133u8, b: 136u8 },
+            elevated: Rgb { r: 64u8, g: 60u8, b: 58u8 },
+            divider: Rgb { r: 62u8, g: 57u8, b: 54u8 },
+            accent_soft: Rgb { r: 84u8, g: 48u8, b: 24u8 },
+            on_accent: Rgb { r: 251u8, g: 241u8, b: 199u8 },
+        }
+    }
+    if name == "nord" {
+        return ThemePalette {
+            name: "nord",
+            bg: Rgb { r: 46u8, g: 52u8, b: 64u8 },
+            surface: Rgb { r: 59u8, g: 66u8, b: 82u8 },
+            border: Rgb { r: 76u8, g: 86u8, b: 106u8 },
+            text: Rgb { r: 236u8, g: 239u8, b: 244u8 },
+            muted: Rgb { r: 168u8, g: 178u8, b: 196u8 },
+            accent: Rgb { r: 94u8, g: 129u8, b: 172u8 },
+            accent_hover: Rgb { r: 114u8, g: 152u8, b: 198u8 },
+            btn: Rgb { r: 67u8, g: 76u8, b: 94u8 },
+            btn_hover: Rgb { r: 84u8, g: 96u8, b: 118u8 },
+            danger: Rgb { r: 191u8, g: 97u8, b: 106u8 },
+            danger_hover: Rgb { r: 212u8, g: 114u8, b: 124u8 },
+            warn: Rgb { r: 235u8, g: 203u8, b: 139u8 },
+            info: Rgb { r: 136u8, g: 192u8, b: 208u8 },
+            elevated: Rgb { r: 71u8, g: 80u8, b: 98u8 },
+            divider: Rgb { r: 66u8, g: 74u8, b: 92u8 },
+            accent_soft: Rgb { r: 56u8, g: 74u8, b: 98u8 },
+            on_accent: Rgb { r: 236u8, g: 239u8, b: 244u8 },
+        }
+    }
+    // Default: mint-dark
+    ThemePalette {
+        name: "mint-dark",
+        bg: Rgb { r: 24u8, g: 26u8, b: 32u8 },
+        surface: Rgb { r: 34u8, g: 37u8, b: 46u8 },
+        border: Rgb { r: 56u8, g: 62u8, b: 76u8 },
+        text: Rgb { r: 235u8, g: 240u8, b: 248u8 },
+        muted: Rgb { r: 156u8, g: 166u8, b: 184u8 },
+        accent: Rgb { r: 56u8, g: 136u8, b: 84u8 },
+        accent_hover: Rgb { r: 68u8, g: 158u8, b: 98u8 },
+        btn: Rgb { r: 48u8, g: 52u8, b: 64u8 },
+        btn_hover: Rgb { r: 62u8, g: 68u8, b: 84u8 },
+        danger: Rgb { r: 146u8, g: 48u8, b: 56u8 },
+        danger_hover: Rgb { r: 174u8, g: 58u8, b: 68u8 },
+        warn: Rgb { r: 224u8, g: 172u8, b: 74u8 },
+        info: Rgb { r: 58u8, g: 128u8, b: 196u8 },
+        elevated: Rgb { r: 42u8, g: 46u8, b: 57u8 },
+        divider: Rgb { r: 46u8, g: 50u8, b: 62u8 },
+        accent_soft: Rgb { r: 34u8, g: 62u8, b: 46u8 },
+        on_accent: Rgb { r: 255u8, g: 255u8, b: 255u8 },
+    }
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    let home = match std.sys.Env.var("HOME") {
+        .Some(v) => if v.is_empty() { "/tmp" } else { v },
+        .None => "/tmp",
+    }
+    let cfg = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(v) => if v.is_empty() { "$home/.config" } else { v },
+        .None => "$home/.config",
+    }
+    "$cfg/blood-desktop"
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    "${config_dir()}/theme.json"
+}
+
+pub fn generated_dir() -> str needs { std.sys.Env } {
+    "${config_dir()}/generated"
+}
+
+pub fn load_active() -> ThemePalette needs { std.sys.Fs, std.sys.Env } {
+    let p = config_path()
+    let txt = try { std.sys.Fs.read_text(p)? } catch {
+        std.sys.IoError { .. } => return by_name("mint-dark"),
+        std.Malformed { .. } => return by_name("mint-dark"),
+    }
+    let cfg = try { std.json.decode<ThemeConfig>(txt)? } catch {
+        std.json.Bad { .. } => return by_name("mint-dark"),
+    }
+    by_name(cfg.active)
+}
+
+pub fn save_active(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let dir = config_dir()
+    let p = "$dir/theme.json"
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let raw = std.json.encode<ThemeConfig>(ThemeConfig { active: name.clone() })
+    let pretty = try { std.json.format_pretty(raw)? } catch {
+        std.json.Bad { .. } => raw,
+    }
+    try { std.sys.write_text(p, "$pretty\n")? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+pub fn rgb_hex_raw(c: Rgb) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(6)
+    out.push_byte(hex.byte((c.r / 16u8).to_u64()))
+    out.push_byte(hex.byte((c.r % 16u8).to_u64()))
+    out.push_byte(hex.byte((c.g / 16u8).to_u64()))
+    out.push_byte(hex.byte((c.g % 16u8).to_u64()))
+    out.push_byte(hex.byte((c.b / 16u8).to_u64()))
+    out.push_byte(hex.byte((c.b % 16u8).to_u64()))
+    try { out.to_str()? } catch { std.Malformed { .. } => "000000" }
+}
+
+pub fn rgb_hex(c: Rgb) -> str {
+    "#${rgb_hex_raw(c)}"
+}
+
+/// Emits a Hyprland theme config fragment (`~/.config/blood-desktop/generated/hyprland-theme.conf`).
+pub fn emit_hyprland_theme(t: ThemePalette) -> str {
+    let bg = rgb_hex_raw(t.bg)
+    let surface = rgb_hex_raw(t.surface)
+    let elevated = rgb_hex_raw(t.elevated)
+    let border = rgb_hex_raw(t.border)
+    let divider = rgb_hex_raw(t.divider)
+    let text = rgb_hex_raw(t.text)
+    let muted = rgb_hex_raw(t.muted)
+    let accent = rgb_hex_raw(t.accent)
+    let accent_hover = rgb_hex_raw(t.accent_hover)
+    let danger = rgb_hex_raw(t.danger)
+    let warn = rgb_hex_raw(t.warn)
+    let info = rgb_hex_raw(t.info)
+    "# Generated by blood-desktop core-theme (${t.name})
+# Source this file from ~/.config/hypr/hyprland.conf:
+#   source = ~/.config/blood-desktop/generated/hyprland-theme.conf
+
+$$blood_bg = rgb($bg)
+$$blood_surface = rgb($surface)
+$$blood_elevated = rgb($elevated)
+$$blood_border = rgb($border)
+$$blood_divider = rgb($divider)
+$$blood_text = rgb($text)
+$$blood_muted = rgb($muted)
+$$blood_accent = rgb($accent)
+$$blood_accent_hover = rgb($accent_hover)
+$$blood_danger = rgb($danger)
+$$blood_warn = rgb($warn)
+$$blood_info = rgb($info)
+
+general {
+    col.active_border = rgb($accent) rgb($accent_hover) 45deg
+    col.inactive_border = rgb($border)
+}
+
+decoration {
+    shadow {
+        color = rgba(${bg}ee)
+    }
+}
+
+group {
+    col.border_active = rgb($accent)
+    col.border_inactive = rgb($divider)
+}
+"
+}
+
+/// Emits a Niri KDL theme fragment (`~/.config/blood-desktop/generated/niri-theme.kdl`).
+pub fn emit_niri_theme(t: ThemePalette) -> str {
+    let bg = rgb_hex(t.bg)
+    let border = rgb_hex(t.border)
+    let accent = rgb_hex(t.accent)
+    let danger = rgb_hex(t.danger)
+    "// Generated by blood-desktop core-theme (${t.name})
+// Include from ~/.config/niri/config.kdl
+
+layout {
+    focus-ring {
+        active-color \"$accent\"
+        inactive-color \"$border\"
+        urgent-color \"$danger\"
+    }
+    border {
+        active-color \"$accent\"
+        inactive-color \"$border\"
+        urgent-color \"$danger\"
+    }
+    shadow {
+        color \"${bg}80\"
+    }
+}
+"
+}
+
+/// Emits a Ghostty terminal theme (`~/.config/blood-desktop/generated/ghostty-theme.conf`).
+pub fn emit_ghostty_theme(t: ThemePalette) -> str {
+    let bg = rgb_hex(t.bg)
+    let surface = rgb_hex(t.surface)
+    let elevated = rgb_hex(t.elevated)
+    let border = rgb_hex(t.border)
+    let text = rgb_hex(t.text)
+    let muted = rgb_hex(t.muted)
+    let accent = rgb_hex(t.accent)
+    let accent_hover = rgb_hex(t.accent_hover)
+    let danger = rgb_hex(t.danger)
+    let danger_hover = rgb_hex(t.danger_hover)
+    let warn = rgb_hex(t.warn)
+    let info = rgb_hex(t.info)
+    let accent_soft = rgb_hex(t.accent_soft)
+    "# Generated by blood-desktop core-theme (${t.name})
+# Include from ~/.config/ghostty/config:
+#   config-file = ~/.config/blood-desktop/generated/ghostty-theme.conf
+
+background = $bg
+foreground = $text
+cursor-color = $accent
+cursor-text = $bg
+selection-background = $accent_soft
+selection-foreground = $text
+palette = 0=$surface
+palette = 1=$danger
+palette = 2=$accent
+palette = 3=$warn
+palette = 4=$info
+palette = 5=$accent_hover
+palette = 6=$info
+palette = 7=$muted
+palette = 8=$border
+palette = 9=$danger_hover
+palette = 10=$accent_hover
+palette = 11=$warn
+palette = 12=$info
+palette = 13=$accent_hover
+palette = 14=$elevated
+palette = 15=$text
+"
+}
+
+/// Emits a Kitty terminal theme (`~/.config/blood-desktop/generated/kitty-theme.conf`).
+pub fn emit_kitty_theme(t: ThemePalette) -> str {
+    let bg = rgb_hex(t.bg)
+    let surface = rgb_hex(t.surface)
+    let elevated = rgb_hex(t.elevated)
+    let border = rgb_hex(t.border)
+    let text = rgb_hex(t.text)
+    let muted = rgb_hex(t.muted)
+    let accent = rgb_hex(t.accent)
+    let accent_hover = rgb_hex(t.accent_hover)
+    let danger = rgb_hex(t.danger)
+    let danger_hover = rgb_hex(t.danger_hover)
+    let warn = rgb_hex(t.warn)
+    let info = rgb_hex(t.info)
+    let accent_soft = rgb_hex(t.accent_soft)
+    let on_accent = rgb_hex(t.on_accent)
+    "# Generated by blood-desktop core-theme (${t.name})
+# Include from ~/.config/kitty/kitty.conf:
+#   include ~/.config/blood-desktop/generated/kitty-theme.conf
+
+background $bg
+foreground $text
+cursor $accent
+cursor_text_color $bg
+selection_background $accent_soft
+selection_foreground $text
+active_border_color $accent
+inactive_border_color $border
+active_tab_foreground $on_accent
+active_tab_background $accent
+inactive_tab_foreground $muted
+inactive_tab_background $surface
+tab_bar_background $bg
+color0 $surface
+color1 $danger
+color2 $accent
+color3 $warn
+color4 $info
+color5 $accent_hover
+color6 $info
+color7 $muted
+color8 $border
+color9 $danger_hover
+color10 $accent_hover
+color11 $warn
+color12 $info
+color13 $accent_hover
+color14 $elevated
+color15 $text
+"
+}
+
+/// Emits an Alacritty TOML theme (`~/.config/blood-desktop/generated/alacritty-theme.toml`).
+pub fn emit_alacritty_theme(t: ThemePalette) -> str {
+    let bg = rgb_hex(t.bg)
+    let surface = rgb_hex(t.surface)
+    let elevated = rgb_hex(t.elevated)
+    let border = rgb_hex(t.border)
+    let text = rgb_hex(t.text)
+    let muted = rgb_hex(t.muted)
+    let accent = rgb_hex(t.accent)
+    let accent_hover = rgb_hex(t.accent_hover)
+    let danger = rgb_hex(t.danger)
+    let danger_hover = rgb_hex(t.danger_hover)
+    let warn = rgb_hex(t.warn)
+    let info = rgb_hex(t.info)
+    let accent_soft = rgb_hex(t.accent_soft)
+    "# Generated by blood-desktop core-theme (${t.name})
+# Import from ~/.config/alacritty/alacritty.toml:
+#   [general]
+#   import = [\"~/.config/blood-desktop/generated/alacritty-theme.toml\"]
+
+[colors.primary]
+background = \"$bg\"
+foreground = \"$text\"
+
+[colors.cursor]
+text = \"$bg\"
+cursor = \"$accent\"
+
+[colors.selection]
+text = \"$text\"
+background = \"$accent_soft\"
+
+[colors.normal]
+black = \"$surface\"
+red = \"$danger\"
+green = \"$accent\"
+yellow = \"$warn\"
+blue = \"$info\"
+magenta = \"$accent_hover\"
+cyan = \"$info\"
+white = \"$muted\"
+
+[colors.bright]
+black = \"$border\"
+red = \"$danger_hover\"
+green = \"$accent_hover\"
+yellow = \"$warn\"
+blue = \"$info\"
+magenta = \"$accent_hover\"
+cyan = \"$elevated\"
+white = \"$text\"
+"
+}
+
+priv fn write_file_ok(path: str, content: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.write_text(path, content)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+/// Writes all 5 desktop theme configs into `dir`.
+pub fn sync_desktop_configs_to(dir: str, theme: ThemePalette) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let ok1 = write_file_ok("$dir/hyprland-theme.conf", emit_hyprland_theme(theme))
+    let ok2 = write_file_ok("$dir/niri-theme.kdl", emit_niri_theme(theme))
+    let ok3 = write_file_ok("$dir/ghostty-theme.conf", emit_ghostty_theme(theme))
+    let ok4 = write_file_ok("$dir/kitty-theme.conf", emit_kitty_theme(theme))
+    let ok5 = write_file_ok("$dir/alacritty-theme.toml", emit_alacritty_theme(theme))
+    ok1 && ok2 && ok3 && ok4 && ok5
+}
+
+/// Writes Hyprland, Niri, Ghostty, Kitty, and Alacritty theme configs into
+/// `~/.config/blood-desktop/generated/`.
+pub fn sync_desktop_configs(theme: ThemePalette) -> bool needs { std.sys.Fs, std.sys.Env } {
+    sync_desktop_configs_to(generated_dir(), theme)
+}
+
+test "by_name resolves all built-in palettes and falls back to mint-dark" {
+    assert by_name("mint-dark").name == "mint-dark"
+    assert by_name("crimson").name == "crimson"
+    assert by_name("tokyo-night").name == "tokyo-night"
+    assert by_name("catppuccin-mocha").name == "catppuccin-mocha"
+    assert by_name("gruvbox-dark").name == "gruvbox-dark"
+    assert by_name("nord").name == "nord"
+    assert by_name("unknown-theme").name == "mint-dark"
+}
+
+test "all 6 palettes expose distinct macOS-clean surface hierarchy" {
+    for name in list_names() {
+        let t = by_name(name)
+        assert t.elevated.r >= t.surface.r
+        assert t.elevated.g >= t.surface.g
+        assert t.elevated.b >= t.surface.b
+        assert t.divider.r > 0u8 || t.divider.g > 0u8 || t.divider.b > 0u8
+    }
+}
+
+test "rgb_hex formats uppercase hex colors" {
+    assert rgb_hex(Rgb { r: 255u8, g: 0u8, b: 128u8 }) == "#FF0080"
+    assert rgb_hex(Rgb { r: 24u8, g: 26u8, b: 32u8 }) == "#181A20"
+    assert rgb_hex_raw(Rgb { r: 24u8, g: 26u8, b: 32u8 }) == "181A20"
+}
+
+test "config emitters produce valid fragments for all 6 themes" {
+    for name in list_names() {
+        let t = by_name(name)
+        let accent_hex = rgb_hex(t.accent)
+        let accent_raw = rgb_hex_raw(t.accent)
+
+        let hypr = emit_hyprland_theme(t)
+        assert hypr.contains("core-theme ($name)")
+        assert hypr.contains("rgb($accent_raw)")
+
+        let niri = emit_niri_theme(t)
+        assert niri.contains("focus-ring")
+        assert niri.contains("active-color \"$accent_hex\"")
+
+        let ghostty = emit_ghostty_theme(t)
+        assert ghostty.contains("cursor-color = $accent_hex")
+        assert ghostty.contains("palette = 15=")
+
+        let kitty = emit_kitty_theme(t)
+        assert kitty.contains("active_border_color $accent_hex")
+        assert kitty.contains("color15 ")
+
+        let alacritty = emit_alacritty_theme(t)
+        assert alacritty.contains("[colors.primary]")
+        assert alacritty.contains("cursor = \"$accent_hex\"")
+    }
+}
+
+test "sync_desktop_configs_to writes all 5 generated files" {
+    provide { std.sys.Host } {
+        let tmp_dir = "/tmp/blood-core-theme-test-sync"
+        let t = by_name("tokyo-night")
+        assert sync_desktop_configs_to(tmp_dir, t)
+        let hypr = try { std.sys.Fs.read_text("$tmp_dir/hyprland-theme.conf")? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        let niri = try { std.sys.Fs.read_text("$tmp_dir/niri-theme.kdl")? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        let ghostty = try { std.sys.Fs.read_text("$tmp_dir/ghostty-theme.conf")? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        let kitty = try { std.sys.Fs.read_text("$tmp_dir/kitty-theme.conf")? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        let alacritty = try { std.sys.Fs.read_text("$tmp_dir/alacritty-theme.toml")? } catch {
+            std.sys.IoError { .. } => "",
+            std.Malformed { .. } => "",
+        }
+        assert hypr.contains("tokyo-night")
+        assert niri.contains("tokyo-night")
+        assert ghostty.contains("tokyo-night")
+        assert kitty.contains("tokyo-night")
+        assert alacritty.contains("tokyo-night")
+    }
+}

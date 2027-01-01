@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood native Disk Usage Analyzer GUI & CLI (`diskmap`, replaces `baobab` / `filelight`).
+//!
+//! Fast iterative in-process directory size scanner with interactive drill-down bars.
+namespace diskmap
+
+const VERSION: str = "0.1.0 (blood-desktop)"
+
+const USAGE: str = r#"diskmap - native Blood Disk Usage Analyzer GUI & CLI (replaces baobab)
+
+Usage:
+  diskmap [PATH]                  Launch native Disk Usage Analyzer GUI
+  diskmap --gui [PATH]            Launch native Disk Usage Analyzer GUI
+  diskmap scan [PATH] [--limit N] Print largest entries sorted by size
+  diskmap --version | --help
+"#
+
+struct EntrySize {
+    name: str,
+    path: str,
+    bytes: u64,
+    items: u64,
+    is_dir: bool,
+}
+
+struct ScanResult {
+    root: str,
+    total_bytes: u64,
+    total_items: u64,
+    children: Vec<EntrySize>,
+}
+
+enum GuiMsg {
+    SetPathInput { v: str },
+    ScanPath,
+    GoUp,
+    DrillInto { path: str },
+}
+
+struct GuiState {
+    theme: core_theme.ThemePalette,
+    path_input: str,
+    result: ScanResult,
+    status_msg: str,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        run_entry(std.os.args())
+    }
+}
+
+priv fn c_rgb(c: core_theme.Rgb) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, 1.0)
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn env_or(key: str, fb: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => if v.is_empty() { fb.clone() } else { v },
+        .None => fb.clone(),
+    }
+}
+
+priv fn parse_u64_or(s: str, fb: u64) -> u64 {
+    let t = s.trim()
+    if t.is_empty() { return fb }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c < 48u8 || c > 57u8 { return fb }
+        val = val * 10 + (c - 48u8).to_u64()
+        i = i + 1
+    }
+    val
+}
+
+priv fn fmt_bytes(bytes: u64) -> str {
+    if bytes >= 1_073_741_824 {
+        let t = (bytes * 10) / 1_073_741_824
+        "${t / 10}.${t % 10} GiB"
+    } else if bytes >= 1_048_576 {
+        let t = (bytes * 10) / 1_048_576
+        "${t / 10}.${t % 10} MiB"
+    } else if bytes >= 1024 {
+        let t = (bytes * 10) / 1024
+        "${t / 10}.${t % 10} KiB"
+    } else {
+        "$bytes B"
+    }
+}
+
+priv fn usage_bar(pct: u64, width: u64) -> str {
+    let clamped = if pct > 100 { 100 } else { pct }
+    let filled = (clamped * width) / 100
+    let out = std.bytes.Bytes.with_capacity(width + 2)
+    out.push_byte(91u8)
+    let i: u64 = 0
+    while i < width {
+        if i < filled { out.push_byte(35u8) } else { out.push_byte(46u8) }
+        i = i + 1
+    }
+    out.push_byte(93u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+priv fn is_virtual_fs(path: str) -> bool {
+    path == "/proc" || path == "/sys" || path == "/dev" || path == "/run"
+}
+
+priv fn join_path(parent: str, child: str) -> str {
+    if parent == "/" { "/$child" } else { "$parent/$child" }
+}
+
+priv fn parent_dir(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == 47u8 { end = end - 1 }
+    let p = path[0..end]
+    let i = p.len()
+    while i > 0 {
+        i = i - 1
+        if p.byte(i) == 47u8 {
+            return if i == 0 { "/" } else { p[0..i].clone() }
+        }
+    }
+    "/"
+}
+
+/// Iterative subtree size computation (zero recursion stack overflow risk).
+priv fn subtree_size(start: str) -> (u64, u64) needs { std.sys.Fs } {
+    let total_bytes: u64 = 0
+    let total_items: u64 = 0
+    let stack: Vec<str> = [start.clone()]
+    while !stack.is_empty() {
+        let cur = try { stack.pop()? } catch { std.NotFound => break }
+        if is_virtual_fs(cur) { continue }
+        let entries = try { std.sys.Fs.list(cur)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for e in entries {
+            let full = join_path(cur, e.name)
+            let st = try { std.sys.Fs.stat(full)? } catch {
+                std.sys.IoError { .. } => continue,
+            }
+            total_items = total_items + 1
+            if st.kind == std.sys.FileKind.Dir {
+                stack.push(full)
+            } else if st.kind == std.sys.FileKind.File {
+                total_bytes = total_bytes + st.len
+            }
+        }
+    }
+    (total_bytes, total_items)
+}
+
+priv fn scan_directory(root_raw: str) -> ScanResult needs { std.sys.Fs } {
+    let end = root_raw.len()
+    while end > 1 && root_raw.byte(end - 1) == 47u8 { end = end - 1 }
+    let root = if end == 0 { "." } else { root_raw[0..end].clone() }
+
+    let children: Vec<EntrySize> = []
+    let total_bytes: u64 = 0
+    let total_items: u64 = 0
+
+    let entries = try { std.sys.Fs.list(root)? } catch {
+        std.sys.IoError { .. } => {
+            return ScanResult { root, total_bytes: 0, total_items: 0, children: [] }
+        }
+    }
+
+    for e in entries {
+        let full = join_path(root, e.name)
+        let st = try { std.sys.Fs.stat(full)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if st.kind == std.sys.FileKind.Dir {
+            let (sz, cnt) = if is_virtual_fs(full) { (0u64, 0u64) } else { subtree_size(full) }
+            total_bytes = total_bytes + sz
+            total_items = total_items + cnt + 1
+            children.push(EntrySize {
+                name: e.name.clone(),
+                path: full,
+                bytes: sz,
+                items: cnt,
+                is_dir: true,
+            })
+        } else if st.kind == std.sys.FileKind.File {
+            total_bytes = total_bytes + st.len
+            total_items = total_items + 1
+            children.push(EntrySize {
+                name: e.name.clone(),
+                path: full,
+                bytes: st.len,
+                items: 1,
+                is_dir: false,
+            })
+        }
+    }
+
+    // Sort children by bytes descending
+    let a: u64 = 1
+    while a < children.len() {
+        let cur = children[a]
+        let key = EntrySize {
+            name: cur.name.clone(),
+            path: cur.path.clone(),
+            bytes: cur.bytes,
+            items: cur.items,
+            is_dir: cur.is_dir,
+        }
+        let b = a
+        while b > 0 && children[b - 1].bytes < key.bytes {
+            let prev = children[b - 1]
+            children[b] = EntrySize {
+                name: prev.name.clone(),
+                path: prev.path.clone(),
+                bytes: prev.bytes,
+                items: prev.items,
+                is_dir: prev.is_dir,
+            }
+            b = b - 1
+        }
+        children[b] = key
+        a = a + 1
+    }
+
+    ScanResult { root, total_bytes, total_items, children }
+}
+
+priv fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = s.theme
+    let bg_root = v.style(ui.Style { bg: .Some(c_rgb(t.bg)), pad: ui.Insets.all(14.0) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_rgb(t.surface)),
+        border: .Some(c_rgb(t.border)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let title_st = v.style(ui.Style { color: .Some(c_rgb(t.text)) })
+    let accent_st = v.style(ui.Style { color: .Some(c_rgb(t.accent)) })
+    let muted_st = v.style(ui.Style { color: .Some(c_rgb(t.muted)) })
+    let active_btn = v.style(ui.Style {
+        bg: .Some(c_rgb(t.accent)),
+        hover_bg: .Some(c_rgb(t.accent_hover)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(6.0),
+    })
+    let idle_btn = v.style(ui.Style {
+        bg: .Some(c_rgb(t.btn)),
+        hover_bg: .Some(c_rgb(t.btn_hover)),
+        color: .Some(c_rgb(t.text)),
+        radius: 6.0,
+        pad: ui.Insets.all(6.0),
+    })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: bg_root }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "Disk Usage Analyzer — Pure Blood", title_st)
+            v.text("tot", "Total: ${fmt_bytes(s.result.total_bytes)}  (${s.result.total_items} items)", accent_st)
+        }
+
+        v.row("nav", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.button_styled("up_btn", "Up (..)", idle_btn, GuiMsg.GoUp)
+            v.field("path_f", "Directory to scan...", s.path_input, ui.FieldSpec { w: .Fill }, |move p| GuiMsg.SetPathInput { v: move p })
+            v.button_styled("scan_btn", "Scan", active_btn, GuiMsg.ScanPath)
+        }
+
+        v.col("list", ui.Box { w: .Fill, h: .Fill, gap: 5.0, style: card_st }) { mut v =>
+            v.text("col_h", "USAGE                     SIZE         ITEMS    NAME (click folder to drill down)", muted_st)
+            if s.result.children.is_empty() {
+                v.text("empty", "Directory is empty or unreadable.", muted_st)
+            } else {
+                let i: u64 = 0
+                while i < s.result.children.len() && i < 18 {
+                    let c = s.result.children[i]
+                    let pct = if s.result.total_bytes > 0 { (c.bytes * 100) / s.result.total_bytes } else { 0 }
+                    let tag = if c.is_dir { "[DIR] " } else { "      " }
+                    let lbl = "${usage_bar(pct, 16)} ${pct}%   ${fmt_bytes(c.bytes)}   (${c.items})   $tag${c.name}"
+                    if c.is_dir {
+                        v.button_box("row_$i", lbl, .Fill, .Hug, idle_btn, GuiMsg.DrillInto { path: c.path.clone() })
+                    } else {
+                        v.text("row_$i", lbl, muted_st)
+                    }
+                    i = i + 1
+                }
+            }
+        }
+
+        v.text("stat", s.status_msg, muted_st)
+    }
+}
+
+priv fn launch_gui(start_path: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    let res = scan_directory(start_path)
+    let init = GuiState {
+        theme: core_theme.load_active(),
+        path_input: res.root.clone(),
+        result: res,
+        status_msg: "Scanned $start_path.",
+    }
+    ui.app.run(
+        "Disk Usage Analyzer — Pure Blood",
+        860.0,
+        600.0,
+        move init,
+        draw_gui,
+        |mut s, move msg, mut _cmds| {
+            match move msg {
+                GuiMsg.SetPathInput { v } => { s.path_input = v }
+                GuiMsg.ScanPath => {
+                    let res = scan_directory(s.path_input)
+                    s.status_msg = "Scanned ${res.root} (${res.children.len()} entries)."
+                    s.path_input = res.root.clone()
+                    s.result = res
+                }
+                GuiMsg.GoUp => {
+                    let up = parent_dir(s.result.root)
+                    let res = scan_directory(up)
+                    s.status_msg = "Scanned ${res.root}."
+                    s.path_input = res.root.clone()
+                    s.result = res
+                }
+                GuiMsg.DrillInto { path } => {
+                    let res = scan_directory(path)
+                    s.status_msg = "Scanned ${res.root}."
+                    s.path_input = res.root.clone()
+                    s.result = res
+                }
+            }
+        },
+    )
+}
+
+priv fn run_entry(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let home = env_or("HOME", ".")
+    if args.is_empty() {
+        return launch_gui(home)
+    }
+    let cmd = args[0]
+    if cmd == "--help" || cmd == "-h" { write_out(USAGE); return 0 }
+    if cmd == "--version" || cmd == "-v" { write_out("diskmap $VERSION\n"); return 0 }
+    if cmd == "--gui" {
+        let target = if args.len() >= 2 { args[1].clone() } else { home }
+        return launch_gui(target)
+    }
+    if cmd == "scan" {
+        let target = home
+        let limit: u64 = 20
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--limit" && i + 1 < args.len() {
+                i = i + 1
+                limit = parse_u64_or(args[i], 20)
+            } else {
+                target = args[i].clone()
+            }
+            i = i + 1
+        }
+        let res = scan_directory(target)
+        write_out("Total: ${fmt_bytes(res.total_bytes)} (${res.total_items} items) in ${res.root}\n")
+        let n: u64 = 0
+        for c in res.children {
+            if n >= limit { break }
+            let pct = if res.total_bytes > 0 { (c.bytes * 100) / res.total_bytes } else { 0 }
+            let tag = if c.is_dir { "/" } else { "" }
+            write_out("${pct}%\t${fmt_bytes(c.bytes)}\t${c.name}$tag\n")
+            n = n + 1
+        }
+        return 0
+    }
+    // Single positional path -> launch GUI on that path
+    launch_gui(cmd)
+}
+
+test "parent_dir climbs paths cleanly" {
+    assert parent_dir("/home/freya/Projects") == "/home/freya"
+    assert parent_dir("/home/") == "/"
+    assert parent_dir("/") == "/"
+}
+
+test "usage_bar renders exact width" {
+    assert usage_bar(50, 10) == "[#####.....]"
+    assert usage_bar(100, 4) == "[####]"
+}

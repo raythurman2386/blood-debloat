@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood native Calculator GUI & CLI (`calc`, replaces `gnome-calculator` / `kcalc`).
+//!
+//! Recursive-descent expression evaluator with `+ - * / % ^ ( )`, `0x` hex & `0b` binary literals,
+//! `pi` / `e`, `sqrt` / `abs` / `floor` / `ceil`, DEC/HEX/BIN programmer readout, and `core-theme` UI.
+namespace calc
+
+const VERSION: str = "0.1.0 (blood-desktop)"
+
+const USAGE: str = r#"calc - native Blood Calculator GUI & CLI (replaces gnome-calculator)
+
+Usage:
+  calc | calc --gui           Launch native Calculator desktop window
+  calc "<EXPRESSION>"         Evaluate expression and print result
+  calc --version | --help
+
+Examples:
+  calc "2^16 - 1"
+  calc "sqrt(144) + 0xff"
+  calc "(1920 * 1080) / 1000000"
+"#
+
+struct Parser {
+    src: str,
+    pos: u64,
+}
+
+struct HistItem {
+    expr: str,
+    result: str,
+}
+
+enum GuiMsg {
+    SetExpr { v: str },
+    Append { tok: str },
+    Backspace,
+    Clear,
+    Evaluate,
+    UseHist { expr: str },
+}
+
+struct GuiState {
+    theme: core_theme.ThemePalette,
+    expr: str,
+    result_str: str,
+    hex_str: str,
+    bin_str: str,
+    error_msg: str,
+    history: Vec<HistItem>,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        run_entry(std.os.args())
+    }
+}
+
+priv fn c_rgb(c: core_theme.Rgb) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, 1.0)
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn skip_ws(mut p: Parser) {
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn peek(p: Parser) -> u8 {
+    if p.pos < p.src.len() { p.src.byte(p.pos) } else { 0u8 }
+}
+
+priv fn sqrt_newton(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let g = if x > 1.0 { x / 2.0 } else { 1.0 }
+    let i: u64 = 0
+    while i < 40 {
+        g = 0.5 * (g + x / g)
+        i = i + 1
+    }
+    g
+}
+
+priv fn pow_f64(base: f64, exp: f64) -> f64 {
+    let ei: i64 = exp.to_i64()
+    if ei.to_f64() == exp && ei >= 0 && ei <= 1024 {
+        let res: f64 = 1.0
+        let b = base
+        let n = ei
+        while n > 0 {
+            if n % 2 == 1 { res = res * b }
+            b = b * b
+            n = n / 2
+        }
+        return res
+    }
+    if ei.to_f64() == exp && ei < 0 && ei >= -1024 {
+        return 1.0 / pow_f64(base, (0 - ei).to_f64())
+    }
+    // Simple exp=0.5 fallback
+    if exp == 0.5 { return sqrt_newton(base) }
+    base
+}
+
+priv fn parse_expr(mut p: Parser) -> Result<f64, str> {
+    let left = match parse_term(mut p) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    while true {
+        skip_ws(mut p)
+        let c = peek(p)
+        if c == 43u8 || c == 45u8 {
+            p.pos = p.pos + 1
+            let right = match parse_term(mut p) {
+                .Ok { value } => value,
+                .Err { error } => return .Err { error },
+            }
+            left = if c == 43u8 { left + right } else { left - right }
+        } else {
+            break
+        }
+    }
+    .Ok { value: left }
+}
+
+priv fn parse_term(mut p: Parser) -> Result<f64, str> {
+    let left = match parse_power(mut p) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    while true {
+        skip_ws(mut p)
+        let c = peek(p)
+        if c == 42u8 || c == 47u8 || c == 37u8 {
+            p.pos = p.pos + 1
+            let right = match parse_power(mut p) {
+                .Ok { value } => value,
+                .Err { error } => return .Err { error },
+            }
+            if c == 42u8 {
+                left = left * right
+            } else if c == 47u8 {
+                if right == 0.0 { return .Err { error: "Division by zero" } }
+                left = left / right
+            } else {
+                if right == 0.0 { return .Err { error: "Modulo by zero" } }
+                let li = left.to_i64()
+                let ri = right.to_i64()
+                left = (li % ri).to_f64()
+            }
+        } else {
+            break
+        }
+    }
+    .Ok { value: left }
+}
+
+priv fn parse_power(mut p: Parser) -> Result<f64, str> {
+    let base = match parse_unary(mut p) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    skip_ws(mut p)
+    if peek(p) == 94u8 {
+        p.pos = p.pos + 1
+        let exp = match parse_power(mut p) {
+            .Ok { value } => value,
+            .Err { error } => return .Err { error },
+        }
+        return .Ok { value: pow_f64(base, exp) }
+    }
+    .Ok { value: base }
+}
+
+priv fn parse_unary(mut p: Parser) -> Result<f64, str> {
+    skip_ws(mut p)
+    let c = peek(p)
+    if c == 45u8 {
+        p.pos = p.pos + 1
+        let v = match parse_unary(mut p) {
+            .Ok { value } => value,
+            .Err { error } => return .Err { error },
+        }
+        return .Ok { value: 0.0 - v }
+    }
+    if c == 43u8 {
+        p.pos = p.pos + 1
+        return parse_unary(mut p)
+    }
+    parse_primary(mut p)
+}
+
+priv fn hex_digit(c: u8) -> i64 {
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_i64() }
+    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_i64() }
+    else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_i64() }
+    else { -1 }
+}
+
+priv fn parse_primary(mut p: Parser) -> Result<f64, str> {
+    skip_ws(mut p)
+    let c = peek(p)
+    if c == 40u8 {
+        p.pos = p.pos + 1
+        let v = match parse_expr(mut p) {
+            .Ok { value } => value,
+            .Err { error } => return .Err { error },
+        }
+        skip_ws(mut p)
+        if peek(p) != 41u8 { return .Err { error: "Missing closing ')'" } }
+        p.pos = p.pos + 1
+        return .Ok { value: v }
+    }
+
+    // Hex 0x... or Binary 0b...
+    if c == 48u8 && p.pos + 1 < p.src.len() {
+        let nxt = p.src.byte(p.pos + 1)
+        if nxt == 120u8 || nxt == 88u8 {
+            p.pos = p.pos + 2
+            let val: i64 = 0
+            let digits: u64 = 0
+            while p.pos < p.src.len() {
+                let d = hex_digit(p.src.byte(p.pos))
+                if d < 0 { break }
+                val = val * 16 + d
+                digits = digits + 1
+                p.pos = p.pos + 1
+            }
+            if digits == 0 { return .Err { error: "Invalid hex literal" } }
+            return .Ok { value: val.to_f64() }
+        }
+        if nxt == 98u8 || nxt == 66u8 {
+            p.pos = p.pos + 2
+            let val: i64 = 0
+            let digits: u64 = 0
+            while p.pos < p.src.len() {
+                let ch = p.src.byte(p.pos)
+                if ch != 48u8 && ch != 49u8 { break }
+                val = val * 2 + (ch - 48u8).to_i64()
+                digits = digits + 1
+                p.pos = p.pos + 1
+            }
+            if digits == 0 { return .Err { error: "Invalid binary literal" } }
+            return .Ok { value: val.to_f64() }
+        }
+    }
+
+    // Number literal
+    if (c >= 48u8 && c <= 57u8) || c == 46u8 {
+        let int_part: f64 = 0.0
+        while p.pos < p.src.len() && p.src.byte(p.pos) >= 48u8 && p.src.byte(p.pos) <= 57u8 {
+            int_part = int_part * 10.0 + (p.src.byte(p.pos) - 48u8).to_f64()
+            p.pos = p.pos + 1
+        }
+        let frac: f64 = 0.0
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 46u8 {
+            p.pos = p.pos + 1
+            let div: f64 = 10.0
+            while p.pos < p.src.len() && p.src.byte(p.pos) >= 48u8 && p.src.byte(p.pos) <= 57u8 {
+                frac = frac + (p.src.byte(p.pos) - 48u8).to_f64() / div
+                div = div * 10.0
+                p.pos = p.pos + 1
+            }
+        }
+        return .Ok { value: int_part + frac }
+    }
+
+    // Identifiers: constants & functions
+    if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) {
+        let start = p.pos
+        while p.pos < p.src.len() {
+            let ch = p.src.byte(p.pos)
+            let ok = (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8)
+            if !ok { break }
+            p.pos = p.pos + 1
+        }
+        let ident = p.src[start..p.pos].clone()
+        if ident == "pi" || ident == "PI" { return .Ok { value: 3.141592653589793 } }
+        if ident == "e" || ident == "E" { return .Ok { value: 2.718281828459045 } }
+        skip_ws(mut p)
+        if peek(p) == 40u8 {
+            p.pos = p.pos + 1
+            let arg = match parse_expr(mut p) {
+                .Ok { value } => value,
+                .Err { error } => return .Err { error },
+            }
+            skip_ws(mut p)
+            if peek(p) != 41u8 { return .Err { error: "Missing ')' after $ident(" } }
+            p.pos = p.pos + 1
+            if ident == "sqrt" {
+                if arg < 0.0 { return .Err { error: "sqrt of negative number" } }
+                return .Ok { value: sqrt_newton(arg) }
+            }
+            if ident == "abs" { return .Ok { value: if arg < 0.0 { 0.0 - arg } else { arg } } }
+            if ident == "floor" {
+                let i = arg.to_i64()
+                return .Ok { value: if arg < 0.0 && i.to_f64() != arg { (i - 1).to_f64() } else { i.to_f64() } }
+            }
+            if ident == "ceil" {
+                let i = arg.to_i64()
+                return .Ok { value: if arg > 0.0 && i.to_f64() != arg { (i + 1).to_f64() } else { i.to_f64() } }
+            }
+            return .Err { error: "Unknown function: $ident" }
+        }
+        return .Err { error: "Unknown identifier: $ident" }
+    }
+
+    .Err { error: "Unexpected token" }
+}
+
+priv fn eval_expr(input: str) -> Result<f64, str> {
+    if input.trim().is_empty() { return .Ok { value: 0.0 } }
+    let p = Parser { src: input.clone(), pos: 0 }
+    let val = match parse_expr(mut p) {
+        .Ok { value } => value,
+        .Err { error } => return .Err { error },
+    }
+    skip_ws(mut p)
+    if p.pos < p.src.len() {
+        return .Err { error: "Trailing characters at pos ${p.pos}" }
+    }
+    .Ok { value: val }
+}
+
+priv fn fmt_number(v: f64) -> str {
+    let iv = v.to_i64()
+    if iv.to_f64() == v {
+        return "$iv"
+    }
+    // Format up to 6 decimal places, trimming trailing zeros
+    let neg = v < 0.0
+    let av = if neg { 0.0 - v } else { v }
+    let scaled = (av * 1_000_000.0 + 0.5).to_u64()
+    let whole = scaled / 1_000_000
+    let frac = scaled % 1_000_000
+    let sign = if neg { "-" } else { "" }
+    if frac == 0 { return "$sign$whole" }
+    let fbuf = std.bytes.Bytes.with_capacity(6)
+    let div: u64 = 100_000
+    while div > 0 {
+        fbuf.push_byte(48u8 + ((frac / div) % 10).to_u8())
+        div = div / 10
+    }
+    let fstr = try { fbuf.to_str()? } catch { std.Malformed { .. } => "0" }
+    let end = fstr.len()
+    while end > 0 && fstr.byte(end - 1) == 48u8 { end = end - 1 }
+    let trimmed = fstr[0..end]
+    "$sign$whole.$trimmed"
+}
+
+priv fn fmt_hex_u64(n: u64) -> str {
+    if n == 0 { return "0x0" }
+    let hex: str = "0123456789ABCDEF"
+    let rev: Vec<u8> = []
+    let x = n
+    while x > 0 {
+        rev.push(hex.byte(x % 16))
+        x = x / 16
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len() + 2)
+    out.push_str("0x")
+    let i = rev.len()
+    while i > 0 {
+        i = i - 1
+        out.push_byte(rev[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "0x0" }
+}
+
+priv fn fmt_bin_u64(n: u64) -> str {
+    if n == 0 { return "0b0" }
+    let rev: Vec<u8> = []
+    let x = n
+    while x > 0 {
+        rev.push(if x % 2 == 1 { 49u8 } else { 48u8 })
+        x = x / 2
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len() + 2)
+    out.push_str("0b")
+    let i = rev.len()
+    while i > 0 {
+        i = i - 1
+        out.push_byte(rev[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "0b0" }
+}
+
+priv fn update_live(mut s: GuiState, push_hist: bool) {
+    match eval_expr(s.expr) {
+        .Ok { value } => {
+            s.error_msg = ""
+            let formatted = fmt_number(value)
+            s.result_str = formatted.clone()
+            let iv = value.to_i64()
+            if iv >= 0 && iv.to_f64() == value {
+                s.hex_str = fmt_hex_u64(iv.to_u64())
+                s.bin_str = fmt_bin_u64(iv.to_u64())
+            } else {
+                s.hex_str = "—"
+                s.bin_str = "—"
+            }
+            if push_hist && !s.expr.trim().is_empty() {
+                s.history.push(HistItem { expr: s.expr.clone(), result: formatted })
+            }
+        }
+        .Err { error } => {
+            s.error_msg = error
+        }
+    }
+}
+
+priv fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = s.theme
+    let bg_root = v.style(ui.Style { bg: .Some(c_rgb(t.bg)), pad: ui.Insets.all(14.0) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_rgb(t.surface)),
+        border: .Some(c_rgb(t.border)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.all(12.0),
+    })
+    let title_st = v.style(ui.Style { color: .Some(c_rgb(t.text)) })
+    let accent_st = v.style(ui.Style { color: .Some(c_rgb(t.accent)) })
+    let muted_st = v.style(ui.Style { color: .Some(c_rgb(t.muted)) })
+    let err_st = v.style(ui.Style { color: .Some(c_rgb(t.danger)) })
+    let active_btn = v.style(ui.Style {
+        bg: .Some(c_rgb(t.accent)),
+        hover_bg: .Some(c_rgb(t.accent_hover)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let idle_btn = v.style(ui.Style {
+        bg: .Some(c_rgb(t.btn)),
+        hover_bg: .Some(c_rgb(t.btn_hover)),
+        color: .Some(c_rgb(t.text)),
+        radius: 6.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let op_btn = v.style(ui.Style {
+        bg: .Some(c_rgb(t.info)),
+        hover_bg: .Some(c_rgb(t.accent_hover)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(10.0),
+    })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: bg_root }) { mut v =>
+        v.text("hdr", "Calculator — Pure Blood", title_st)
+
+        // Display card
+        v.col("disp", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+            v.field("expr_f", "Type expression (e.g. 2^16 - 1, sqrt(144), 0xff)...", s.expr, ui.FieldSpec { w: .Fill }, |move e| GuiMsg.SetExpr { v: move e })
+            v.row("res_r", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("res_v", "= ${s.result_str}", accent_st)
+                if !s.error_msg.is_empty() {
+                    v.text("err_v", s.error_msg, err_st)
+                }
+            }
+            v.text("prog_r", "HEX: ${s.hex_str}    |    BIN: ${s.bin_str}", muted_st)
+        }
+
+        // Keypad
+        v.col("pad", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+            v.row("r0", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.button_box("k_clr", "C", .Fill, .Hug, idle_btn, GuiMsg.Clear)
+                v.button_box("k_bs", "⌫", .Fill, .Hug, idle_btn, GuiMsg.Backspace)
+                v.button_box("k_lp", "(", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: "(" })
+                v.button_box("k_rp", ")", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: ")" })
+                v.button_box("k_pw", "^", .Fill, .Hug, op_btn, GuiMsg.Append { tok: "^" })
+            }
+            v.row("r1", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.button_box("k_7", "7", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: "7" })
+                v.button_box("k_8", "8", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: "8" })
+                v.button_box("k_9", "9", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: "9" })
+                v.button_box("k_dv", "/", .Fill, .Hug, op_btn, GuiMsg.Append { tok: "/" })
+                v.button_box("k_sq", "sqrt", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: "sqrt(" })
+            }
+            v.row("r2", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.button_box("k_4", "4", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: "4" })
+                v.button_box("k_5", "5", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: "5" })
+                v.button_box("k_6", "6", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: "6" })
+                v.button_box("k_ml", "*", .Fill, .Hug, op_btn, GuiMsg.Append { tok: "*" })
+                v.button_box("k_pi", "pi", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: "pi" })
+            }
+            v.row("r3", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.button_box("k_1", "1", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: "1" })
+                v.button_box("k_2", "2", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: "2" })
+                v.button_box("k_3", "3", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: "3" })
+                v.button_box("k_sb", "-", .Fill, .Hug, op_btn, GuiMsg.Append { tok: "-" })
+                v.button_box("k_md", "%", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: "%" })
+            }
+            v.row("r4", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.button_box("k_0", "0", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: "0" })
+                v.button_box("k_dt", ".", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: "." })
+                v.button_box("k_hx", "0x", .Fill, .Hug, idle_btn, GuiMsg.Append { tok: "0x" })
+                v.button_box("k_ad", "+", .Fill, .Hug, op_btn, GuiMsg.Append { tok: "+" })
+                v.button_box("k_eq", "=", .Fill, .Hug, active_btn, GuiMsg.Evaluate)
+            }
+        }
+
+        // History
+        v.col("hist", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: card_st }) { mut v =>
+            v.text("hh", "History", muted_st)
+            if s.history.is_empty() {
+                v.text("he", "Press '=' to record calculations here.", muted_st)
+            } else {
+                let i = s.history.len()
+                let shown: u64 = 0
+                while i > 0 && shown < 5 {
+                    i = i - 1
+                    let h = s.history[i]
+                    v.button_box("hi_$i", "${h.expr}  =  ${h.result}", .Fill, .Hug, idle_btn, GuiMsg.UseHist { expr: h.expr.clone() })
+                    shown = shown + 1
+                }
+            }
+        }
+    }
+}
+
+priv fn launch_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    let init = GuiState {
+        theme: core_theme.load_active(),
+        expr: "",
+        result_str: "0",
+        hex_str: "0x0",
+        bin_str: "0b0",
+        error_msg: "",
+        history: [],
+    }
+    ui.app.run(
+        "Calculator — Pure Blood",
+        520.0,
+        560.0,
+        move init,
+        draw_gui,
+        |mut s, move msg, mut _cmds| {
+            match move msg {
+                GuiMsg.SetExpr { v } => { s.expr = v; update_live(mut s, false) }
+                GuiMsg.Append { tok } => { s.expr = "${s.expr}$tok"; update_live(mut s, false) }
+                GuiMsg.Backspace => {
+                    if !s.expr.is_empty() {
+                        s.expr = s.expr[0..s.expr.len() - 1].clone()
+                        update_live(mut s, false)
+                    }
+                }
+                GuiMsg.Clear => {
+                    s.expr = ""
+                    s.result_str = "0"
+                    s.hex_str = "0x0"
+                    s.bin_str = "0b0"
+                    s.error_msg = ""
+                }
+                GuiMsg.Evaluate => { update_live(mut s, true) }
+                GuiMsg.UseHist { expr } => { s.expr = expr; update_live(mut s, false) }
+            }
+        },
+    )
+}
+
+priv fn run_entry(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    if args.is_empty() || args[0] == "--gui" { return launch_gui() }
+    if args[0] == "--help" || args[0] == "-h" { write_out(USAGE); return 0 }
+    if args[0] == "--version" || args[0] == "-v" { write_out("calc $VERSION\n"); return 0 }
+    // Join all args into expression
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 0
+    while i < args.len() {
+        if i > 0 { buf.push_byte(32u8) }
+        buf.push_str(args[i])
+        i = i + 1
+    }
+    let expr = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+    match eval_expr(expr) {
+        .Ok { value } => {
+            write_out("${fmt_number(value)}\n")
+            0
+        }
+        .Err { error } => {
+            std.sys.Stdio.eprintln("calc: $error")
+            1
+        }
+    }
+}
+
+test "eval_expr handles precedence, power, hex, bin, and sqrt" {
+    assert eval_expr("2 + 3 * 4") == .Ok { value: 14.0 }
+    assert eval_expr("2^16 - 1") == .Ok { value: 65535.0 }
+    assert eval_expr("0xff + 0b101") == .Ok { value: 260.0 }
+    assert eval_expr("sqrt(144)") == .Ok { value: 12.0 }
+}
+
+test "fmt_hex_u64 and fmt_bin_u64" {
+    assert fmt_hex_u64(255) == "0xFF"
+    assert fmt_bin_u64(10) == "0b1010"
+}

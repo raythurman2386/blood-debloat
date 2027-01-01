@@ -1,0 +1,573 @@
+// SPDX-License-Identifier: MIT
+//! Pure-Blood native System Monitor GUI & CLI (`sysmon`, replaces `gnome-system-monitor`).
+//!
+//! Reads `/proc/meminfo`, `/proc/loadavg`, `/proc/uptime`, `/proc/net/dev`, `/sys/class/hwmon`,
+//! and `/proc/[pid]/status` directly in-process with zero Python/GTK/Qt overhead.
+namespace sysmon
+
+const VERSION: str = "0.1.0 (blood-desktop)"
+
+const USAGE: str = r#"sysmon - native Blood System Monitor GUI & CLI (replaces gnome-system-monitor)
+
+Usage:
+  sysmon | sysmon --gui                    Launch native System Monitor desktop window
+  sysmon summary                           Print CPU, memory, swap, temps, uptime, network
+  sysmon top [--limit N] [--sort mem|pid|name]
+                                           Print top processes
+  sysmon kill <PID>                        Send SIGTERM to a process
+  sysmon --version | --help
+"#
+
+struct ProcEntry {
+    pid: u64,
+    name: str,
+    state: str,
+    rss_kb: u64,
+    threads: u64,
+}
+
+struct SysSnapshot {
+    mem_total_kb: u64,
+    mem_avail_kb: u64,
+    swap_total_kb: u64,
+    swap_free_kb: u64,
+    load_avg: str,
+    uptime_str: str,
+    cpu_cores: u64,
+    temp_c: u64,
+    rx_bytes: u64,
+    tx_bytes: u64,
+    procs: Vec<ProcEntry>,
+}
+
+enum SortBy {
+    Mem,
+    Pid,
+    Name,
+}
+
+enum GuiMsg {
+    Refresh,
+    SearchChanged { q: str },
+    SetSort { by: str },
+    SelectPid { pid: u64 },
+    KillSelected,
+}
+
+struct GuiState {
+    theme: core_theme.ThemePalette,
+    snap: SysSnapshot,
+    search: str,
+    sort_by: SortBy,
+    selected_pid: u64,
+    status_msg: str,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        run_entry(std.os.args())
+    }
+}
+
+priv fn c_rgb(c: core_theme.Rgb) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, 1.0)
+}
+
+priv fn write_out(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+        i = i + 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn parse_u64_first(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) < 48u8 || s.byte(i) > 57u8) {
+        i = i + 1
+    }
+    let val: u64 = 0
+    while i < s.len() && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+        val = val * 10 + (s.byte(i) - 48u8).to_u64()
+        i = i + 1
+    }
+    val
+}
+
+priv fn fmt_bytes(bytes: u64) -> str {
+    if bytes >= 1_073_741_824 {
+        let tenths = (bytes * 10) / 1_073_741_824
+        "${tenths / 10}.${tenths % 10} GiB"
+    } else if bytes >= 1_048_576 {
+        let tenths = (bytes * 10) / 1_048_576
+        "${tenths / 10}.${tenths % 10} MiB"
+    } else if bytes >= 1024 {
+        "${bytes / 1024} KiB"
+    } else {
+        "$bytes B"
+    }
+}
+
+priv fn fmt_kb(kb: u64) -> str {
+    fmt_bytes(kb * 1024)
+}
+
+priv fn fmt_uptime(secs: u64) -> str {
+    let d = secs / 86400
+    let h = (secs % 86400) / 3600
+    let m = (secs % 3600) / 60
+    if d > 0 { "${d}d ${h}h ${m}m" }
+    else if h > 0 { "${h}h ${m}m" }
+    else { "${m}m" }
+}
+
+priv fn ascii_bar(pct: u64, width: u64) -> str {
+    let clamped = if pct > 100 { 100 } else { pct }
+    let filled = (clamped * width) / 100
+    let out = std.bytes.Bytes.with_capacity(width + 2)
+    out.push_byte(91u8) // [
+    let i: u64 = 0
+    while i < width {
+        if i < filled { out.push_byte(35u8) } else { out.push_byte(45u8) }
+        i = i + 1
+    }
+    out.push_byte(93u8) // ]
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+priv fn parse_proc_status(pid: u64, txt: str) -> Option<ProcEntry> {
+    let name = ""
+    let state = ""
+    let rss_kb: u64 = 0
+    let threads: u64 = 1
+    for raw in txt.lines() {
+        if raw.starts_with("Name:") {
+            name = raw[5..raw.len()].trim().clone()
+        } else if raw.starts_with("State:") {
+            let st = raw[6..raw.len()].trim()
+            if !st.is_empty() { state = st[0..1].clone() }
+        } else if raw.starts_with("VmRSS:") {
+            rss_kb = parse_u64_first(raw[6..raw.len()])
+        } else if raw.starts_with("Threads:") {
+            threads = parse_u64_first(raw[8..raw.len()])
+        }
+    }
+    if name.is_empty() { return .None }
+    .Some(ProcEntry { pid, name, state, rss_kb, threads })
+}
+
+priv fn sort_procs(mut procs: Vec<ProcEntry>, by: SortBy) {
+    let a: u64 = 1
+    while a < procs.len() {
+        let cur = procs[a]
+        let key = ProcEntry {
+            pid: cur.pid,
+            name: cur.name.clone(),
+            state: cur.state.clone(),
+            rss_kb: cur.rss_kb,
+            threads: cur.threads,
+        }
+        let b = a
+        while b > 0 {
+            let prev = procs[b - 1]
+            let swap = match by {
+                SortBy.Mem => prev.rss_kb < key.rss_kb,
+                SortBy.Pid => prev.pid > key.pid,
+                SortBy.Name => ascii_lower(prev.name) > ascii_lower(key.name),
+            }
+            if !swap { break }
+            procs[b] = ProcEntry {
+                pid: prev.pid,
+                name: prev.name.clone(),
+                state: prev.state.clone(),
+                rss_kb: prev.rss_kb,
+                threads: prev.threads,
+            }
+            b = b - 1
+        }
+        procs[b] = key
+        a = a + 1
+    }
+}
+
+priv fn read_hwmon_max_temp() -> u64 needs { std.sys.Fs } {
+    let max_mc: u64 = 0
+    let entries = try { std.sys.Fs.list("/sys/class/hwmon")? } catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    for e in entries {
+        let base = "/sys/class/hwmon/${e.name}"
+        let files = try { std.sys.Fs.list(base)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for f in files {
+            if f.name.starts_with("temp") && f.name.ends_with("_input") {
+                match read_opt("$base/${f.name}") {
+                    .Some(t) => {
+                        let mc = parse_u64_first(t)
+                        if mc > max_mc && mc < 150_000 { max_mc = mc }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    max_mc / 1000
+}
+
+priv fn capture_snapshot(by: SortBy) -> SysSnapshot needs { std.sys.Fs } {
+    let mem_total: u64 = 0
+    let mem_avail: u64 = 0
+    let swap_total: u64 = 0
+    let swap_free: u64 = 0
+    match read_opt("/proc/meminfo") {
+        .Some(txt) => {
+            for line in txt.lines() {
+                if line.starts_with("MemTotal:") { mem_total = parse_u64_first(line) }
+                else if line.starts_with("MemAvailable:") { mem_avail = parse_u64_first(line) }
+                else if line.starts_with("SwapTotal:") { swap_total = parse_u64_first(line) }
+                else if line.starts_with("SwapFree:") { swap_free = parse_u64_first(line) }
+            }
+        }
+        .None => {}
+    }
+
+    let load_avg = match read_opt("/proc/loadavg") {
+        .Some(txt) => {
+            let parts = txt.trim().split(" ")
+            if parts.len() >= 3 { "${parts[0]}  ${parts[1]}  ${parts[2]}" } else { txt.trim().clone() }
+        }
+        .None => "0.00",
+    }
+
+    let uptime_str = match read_opt("/proc/uptime") {
+        .Some(txt) => fmt_uptime(parse_u64_first(txt)),
+        .None => "0m",
+    }
+
+    let cpu_cores: u64 = 0
+    match read_opt("/proc/stat") {
+        .Some(txt) => {
+            for line in txt.lines() {
+                if line.starts_with("cpu") && line.len() > 3 && line.byte(3) >= 48u8 && line.byte(3) <= 57u8 {
+                    cpu_cores = cpu_cores + 1
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let rx_total: u64 = 0
+    let tx_total: u64 = 0
+    match read_opt("/proc/net/dev") {
+        .Some(txt) => {
+            for raw in txt.lines() {
+                let line = raw.trim()
+                if !line.contains(":") || line.starts_with("lo:") { continue }
+                let colon = try { line.find(":")? } catch { std.NotFound => continue }
+                let rest = line[colon + 1..line.len()].trim()
+                let nums: Vec<u64> = []
+                for tok in rest.split(" ") {
+                    let t = tok.trim()
+                    if !t.is_empty() { nums.push(parse_u64_first(t)) }
+                }
+                if nums.len() >= 9 {
+                    rx_total = rx_total + nums[0]
+                    tx_total = tx_total + nums[8]
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let procs: Vec<ProcEntry> = []
+    let proc_entries = try { std.sys.Fs.list("/proc")? } catch {
+        std.sys.IoError { .. } => [],
+    }
+    for e in proc_entries {
+        if !is_all_digits(e.name) { continue }
+        let pid = parse_u64_first(e.name)
+        match read_opt("/proc/${e.name}/status") {
+            .Some(st) => {
+                match parse_proc_status(pid, st) {
+                    .Some(p) => procs.push(move p),
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    sort_procs(mut procs, by)
+
+    SysSnapshot {
+        mem_total_kb: mem_total,
+        mem_avail_kb: mem_avail,
+        swap_total_kb: swap_total,
+        swap_free_kb: swap_free,
+        load_avg,
+        uptime_str,
+        cpu_cores,
+        temp_c: read_hwmon_max_temp(),
+        rx_bytes: rx_total,
+        tx_bytes: tx_total,
+        procs,
+    }
+}
+
+priv fn kill_pid(pid: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("kill")
+    cmd.args = ["-TERM", "$pid"]
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        out.status == (std.sys.Exit.Code { code: 0u8 })
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = s.theme
+    let bg_root = v.style(ui.Style { bg: .Some(c_rgb(t.bg)), pad: ui.Insets.all(14.0) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_rgb(t.surface)),
+        border: .Some(c_rgb(t.border)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let title_st = v.style(ui.Style { color: .Some(c_rgb(t.text)) })
+    let accent_st = v.style(ui.Style { color: .Some(c_rgb(t.accent)) })
+    let muted_st = v.style(ui.Style { color: .Some(c_rgb(t.muted)) })
+    let active_btn = v.style(ui.Style {
+        bg: .Some(c_rgb(t.accent)),
+        hover_bg: .Some(c_rgb(t.accent_hover)),
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(6.0),
+    })
+    let idle_btn = v.style(ui.Style {
+        bg: .Some(c_rgb(t.btn)),
+        hover_bg: .Some(c_rgb(t.btn_hover)),
+        color: .Some(c_rgb(t.text)),
+        radius: 6.0,
+        pad: ui.Insets.all(6.0),
+    })
+    let danger_btn = v.style(ui.Style {
+        bg: .Some(c_rgb(t.danger)),
+        hover_bg: .Some(c_rgb(t.danger_hover)),
+        color: .Some(ui.Color.srgb(255u8, 240u8, 240u8, 1.0)),
+        radius: 6.0,
+        pad: ui.Insets.all(6.0),
+    })
+
+    let mem_used = if s.snap.mem_total_kb > s.snap.mem_avail_kb { s.snap.mem_total_kb - s.snap.mem_avail_kb } else { 0 }
+    let mem_pct = if s.snap.mem_total_kb > 0 { (mem_used * 100) / s.snap.mem_total_kb } else { 0 }
+    let swap_used = if s.snap.swap_total_kb > s.snap.swap_free_kb { s.snap.swap_total_kb - s.snap.swap_free_kb } else { 0 }
+    let swap_pct = if s.snap.swap_total_kb > 0 { (swap_used * 100) / s.snap.swap_total_kb } else { 0 }
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: bg_root }) { mut v =>
+        // Header
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("hdr_l", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.text("title", "System Monitor — Pure Blood", title_st)
+                v.text("cnt", "${s.snap.procs.len()} processes  |  Up ${s.snap.uptime_str}", muted_st)
+            }
+            v.row("hdr_r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.button_styled("ref_btn", "Refresh", active_btn, GuiMsg.Refresh)
+                if s.selected_pid > 0 {
+                    v.button_styled("kill_btn", "End Process (${s.selected_pid})", danger_btn, GuiMsg.KillSelected)
+                }
+            }
+        }
+
+        // Resource overview cards
+        v.row("cards", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+            v.col("c_cpu", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_st }) { mut v =>
+                v.text("c_cpu_h", "CPU & Thermal", accent_st)
+                v.text("c_cpu_v", "${s.snap.cpu_cores} Threads  |  Load: ${s.snap.load_avg}", title_st)
+                let tmp = if s.snap.temp_c > 0 { "Peak Sensor: ${s.snap.temp_c} C" } else { "Sensors: N/A" }
+                v.text("c_cpu_t", tmp, muted_st)
+            }
+            v.col("c_mem", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_st }) { mut v =>
+                v.text("c_mem_h", "Memory & Swap", accent_st)
+                v.text("c_mem_v", "RAM: ${fmt_kb(mem_used)} / ${fmt_kb(s.snap.mem_total_kb)} ($mem_pct%) ${ascii_bar(mem_pct, 12)}", title_st)
+                v.text("c_mem_s", "Swap: ${fmt_kb(swap_used)} / ${fmt_kb(s.snap.swap_total_kb)} ($swap_pct%)", muted_st)
+            }
+            v.col("c_net", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_st }) { mut v =>
+                v.text("c_net_h", "Network Totals", accent_st)
+                v.text("c_net_rx", "RX: ${fmt_bytes(s.snap.rx_bytes)}", title_st)
+                v.text("c_net_tx", "TX: ${fmt_bytes(s.snap.tx_bytes)}", muted_st)
+            }
+        }
+
+        // Filter & Sort bar
+        v.row("bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.field("srch", "Filter processes by name...", s.search, ui.FieldSpec { w: .Fill }, |move q| GuiMsg.SearchChanged { q: move q })
+            v.text("s_lbl", "Sort:", muted_st)
+            let is_m = match s.sort_by { SortBy.Mem => true, _ => false }
+            let is_p = match s.sort_by { SortBy.Pid => true, _ => false }
+            let is_n = match s.sort_by { SortBy.Name => true, _ => false }
+            v.button_styled("sm", "Memory", if is_m { active_btn } else { idle_btn }, GuiMsg.SetSort { by: "mem" })
+            v.button_styled("sp", "PID", if is_p { active_btn } else { idle_btn }, GuiMsg.SetSort { by: "pid" })
+            v.button_styled("sn", "Name", if is_n { active_btn } else { idle_btn }, GuiMsg.SetSort { by: "name" })
+        }
+
+        // Process table
+        v.col("tbl", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: card_st }) { mut v =>
+            v.text("th", "PID       STATE  THREADS   RSS         NAME", muted_st)
+            let q = ascii_lower(s.search)
+            let shown: u64 = 0
+            let i: u64 = 0
+            while i < s.snap.procs.len() && shown < 10 {
+                let p = s.snap.procs[i]
+                if q.is_empty() || ascii_lower(p.name).contains(q) {
+                    let is_sel = p.pid == s.selected_pid
+                    let lbl = "${p.pid}   [${p.state}]   ${p.threads}T   ${fmt_kb(p.rss_kb)}   —   ${p.name}"
+                    v.button_box("pr_${p.pid}", lbl, .Fill, .Hug, if is_sel { active_btn } else { idle_btn }, GuiMsg.SelectPid { pid: p.pid })
+                    shown = shown + 1
+                }
+                i = i + 1
+            }
+        }
+
+        v.text("stat", s.status_msg, muted_st)
+    }
+}
+
+priv fn launch_gui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let init = GuiState {
+        theme: core_theme.load_active(),
+        snap: capture_snapshot(SortBy.Mem),
+        search: "",
+        sort_by: SortBy.Mem,
+        selected_pid: 0,
+        status_msg: "Live snapshot from /proc & /sys.",
+    }
+    ui.app.run(
+        "System Monitor — Pure Blood",
+        880.0,
+        620.0,
+        move init,
+        draw_gui,
+        |mut s, move msg, mut _cmds| {
+            match move msg {
+                GuiMsg.Refresh => {
+                    s.snap = capture_snapshot(s.sort_by)
+                    s.status_msg = "Refreshed (${s.snap.procs.len()} processes)."
+                }
+                GuiMsg.SearchChanged { q } => { s.search = q }
+                GuiMsg.SetSort { by } => {
+                    if by == "pid" { s.sort_by = SortBy.Pid }
+                    else if by == "name" { s.sort_by = SortBy.Name }
+                    else { s.sort_by = SortBy.Mem }
+                    s.snap = capture_snapshot(s.sort_by)
+                }
+                GuiMsg.SelectPid { pid } => { s.selected_pid = pid }
+                GuiMsg.KillSelected => {
+                    if s.selected_pid > 0 {
+                        let ok = kill_pid(s.selected_pid)
+                        s.status_msg = if ok { "Sent SIGTERM to PID ${s.selected_pid}." } else { "Failed to kill PID ${s.selected_pid}." }
+                        s.selected_pid = 0
+                        s.snap = capture_snapshot(s.sort_by)
+                    }
+                }
+            }
+        },
+    )
+}
+
+priv fn run_entry(args: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    if args.is_empty() || args[0] == "--gui" {
+        return launch_gui()
+    }
+    let cmd = args[0]
+    if cmd == "--help" || cmd == "-h" { write_out(USAGE); return 0 }
+    if cmd == "--version" || cmd == "-v" { write_out("sysmon $VERSION\n"); return 0 }
+    if cmd == "summary" {
+        let s = capture_snapshot(SortBy.Mem)
+        let used = if s.mem_total_kb > s.mem_avail_kb { s.mem_total_kb - s.mem_avail_kb } else { 0 }
+        let pct = if s.mem_total_kb > 0 { (used * 100) / s.mem_total_kb } else { 0 }
+        write_out("CPU Threads: ${s.cpu_cores}  Load: ${s.load_avg}  Temp: ${s.temp_c}C\n")
+        write_out("Memory:      ${fmt_kb(used)} / ${fmt_kb(s.mem_total_kb)} ($pct%)\n")
+        write_out("Uptime:      ${s.uptime_str}  Processes: ${s.procs.len()}\n")
+        write_out("Network:     RX ${fmt_bytes(s.rx_bytes)}  TX ${fmt_bytes(s.tx_bytes)}\n")
+        return 0
+    }
+    if cmd == "top" {
+        let limit: u64 = 15
+        let by = SortBy.Mem
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--limit" && i + 1 < args.len() { i = i + 1; limit = parse_u64_first(args[i]) }
+            else if args[i] == "--sort" && i + 1 < args.len() {
+                i = i + 1
+                if args[i] == "pid" { by = SortBy.Pid }
+                else if args[i] == "name" { by = SortBy.Name }
+                else { by = SortBy.Mem }
+            }
+            i = i + 1
+        }
+        let s = capture_snapshot(by)
+        let n: u64 = 0
+        for p in s.procs {
+            if n >= limit { break }
+            write_out("${p.pid}\t${p.state}\t${fmt_kb(p.rss_kb)}\t${p.name}\n")
+            n = n + 1
+        }
+        return 0
+    }
+    if cmd == "kill" && args.len() >= 2 {
+        let pid = parse_u64_first(args[1])
+        return if kill_pid(pid) { write_out("Sent SIGTERM to $pid\n"); 0 } else { 1 }
+    }
+    write_out(USAGE)
+    1
+}
+
+test "fmt_bytes formats human readable sizes" {
+    assert fmt_bytes(512) == "512 B"
+    assert fmt_bytes(4096) == "4 KiB"
+    assert fmt_bytes(1_572_864) == "1.5 MiB"
+}
+
+test "parse_proc_status extracts pid name state rss threads" {
+    let sample = "Name:\tfirefox\nState:\tS (sleeping)\nThreads:\t42\nVmRSS:\t204800 kB\n"
+    match parse_proc_status(1234, sample) {
+        .Some(p) => {
+            assert p.pid == 1234
+            assert p.name == "firefox"
+            assert p.state == "S"
+            assert p.rss_kb == 204800
+            assert p.threads == 42
+        }
+        .None => assert false
+    }
+}

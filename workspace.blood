@@ -15,5 +15,18 @@ Workspace {
         "packages/kinfo",
         "packages/xdg-mime",
         "packages/xdg-settings",
+        "packages/bulky",
+        "packages/thingy",
+        "packages/webapp-manager",
+        "packages/mintwelcome",
+        "packages/fingwit",
+        "packages/lightdm-settings",
+        "packages/core-theme",
+        "packages/sysmon",
+        "packages/diskmap",
+        "packages/calc",
+        "packages/power",
+        "packages/palette",
+        "packages/launcher",
     ]
 }
